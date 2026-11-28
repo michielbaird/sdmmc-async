@@ -28,6 +28,10 @@ pub struct SpiFaults {
     pub write_crc_errors: u32,
     /// Answer every written block with this data response token (low five bits) and do not store it.
     pub write_response: Option<u8>,
+    /// The card sends no data response after a written block.
+    pub write_no_response: bool,
+    /// Answer a write command (CMD24) with this R1 instead of accepting it.
+    pub write_command_r1: Option<u8>,
 }
 
 impl Default for SpiFaults {
@@ -46,6 +50,8 @@ impl Default for SpiFaults {
             write_busy_forever: false,
             write_crc_errors: 0,
             write_response: None,
+            write_no_response: false,
+            write_command_r1: None,
         }
     }
 }
@@ -305,6 +311,10 @@ impl FakeCard {
                     self.response.push_back(0x08);
                 }
             }
+            24 if self.faults.write_command_r1.is_some() => {
+                self.response
+                    .push_back(self.faults.write_command_r1.unwrap());
+            }
             24 => {
                 let lba = if self.high_capacity {
                     argument
@@ -346,6 +356,9 @@ impl FakeCard {
             0x05
         };
         // `xxx0sss1`: the status is in bits 1 to 3, the top three bits are undefined.
+        if self.faults.write_no_response {
+            return;
+        }
         self.response.push_back(0xe0 | token);
         self.busy = if self.faults.write_busy_forever {
             usize::MAX
