@@ -30,10 +30,22 @@ pub enum Error<E> {
     NotADirectory,
     /// The path or a name in it is not valid.
     InvalidName,
-    /// A name is longer than 255 bytes.
+    /// A name is longer than 255 bytes of UTF-8 (the limit is in bytes, not characters, so that a name this crate writes can
+    /// be read back).
     NameTooLong,
     /// The file's cluster chain ends before its recorded size: the volume is damaged.
     TruncatedFile,
     /// A seek past the end of the file.
     InvalidPosition,
+    /// The volume has no free cluster left (or no free directory slot, in a directory that cannot grow).
+    NoSpace,
+    /// The path already names a file or directory.
+    AlreadyExists,
+    /// A directory that must be empty is not.
+    NotEmpty,
+    /// The file would be larger than the filesystem allows (4 GiB less one byte on FAT32).
+    FileTooLarge,
+    /// The operation is not allowed here: a directory cannot move into itself, and a handle must belong to the filesystem it
+    /// is used on.
+    InvalidOperation,
 }
