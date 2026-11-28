@@ -61,7 +61,7 @@ pub async fn send_init_clocks<B: SpiBus<u8>>(bus: &mut B) -> Result<(), B::Error
 
 /// An SD card behind a `SpiDevice`, so the bus can be shared with other devices. Every device on a
 /// shared bus keeps its own clock and mode in its own `SpiDevice`; this driver never touches the bus
-/// configuration. The card is read-only.
+/// configuration. The card is read-only unless the `write` feature is on.
 ///
 /// The SD spec wants chip select low from the command through the data block. A read is therefore
 /// one transaction: the command frame, a window for the R1 and the idle bytes before the data token,
@@ -304,6 +304,10 @@ where
             .ok_or(SpiError::Timeout)?;
         if r1 != 0x00 {
             return Err(SpiError::BadResponse(r1));
+        }
+        // The card answers the block with a data response in the byte after the CRC. Idle there means it sent none.
+        if response[0] == 0xff {
+            return Err(SpiError::Timeout);
         }
         // The data response is `xxx0sss1`; `sss` is 010 accepted, 101 CRC error, 110 write error.
         let status = match response[0] & 0x1f {

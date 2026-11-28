@@ -71,10 +71,12 @@ impl crate::BlockWrite for RamCard {
             return Ok(());
         }
         let start = block as usize * BLOCK_SIZE;
-        if let Some(slot) = self.image.get_mut(start..start + BLOCK_SIZE) {
-            slot.copy_from_slice(buffer);
-            self.writes += 1;
-        }
+        let slot = self
+            .image
+            .get_mut(start..start + BLOCK_SIZE)
+            .unwrap_or_else(|| panic!("RamCard: write to block {block}, past the end of the card"));
+        slot.copy_from_slice(buffer);
+        self.writes += 1;
         Ok(())
     }
 }
