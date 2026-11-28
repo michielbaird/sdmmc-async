@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-11-28
+
+Writing arrives, behind the `write` feature, and `Volume::mount()` gets four times smaller. Nothing that worked in 0.1.0 needs to change: the new `Error` and `SpiError` variants are covered by `#[non_exhaustive]`, and `mount` still `.await`s the same way. A minor-version bump because of the size of the addition, and because `mount` is now a plain function returning `impl Future` instead of an `async fn`.
 
 - New `write` feature (off by default): the `BlockWrite` trait; block writes on `SpiSdCard` (CMD24, with the data response, the busy wait and a repeat on a CRC-error response); a writable `RamCard` with `lose_power_after` for tests.
 - With `write`, on both FAT32 and exFAT: `Volume::write_file`, `flush_file`, `set_len`, `sync`, `set_clock`, `create_file`, `create_dir`, `remove_file`, `remove_dir`, `rename`; `Timestamp`.
