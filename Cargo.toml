@@ -45,6 +45,10 @@ name = "exfat"
 required-features = ["exfat"]
 
 [[test]]
+name = "future_size"
+required-features = ["fat32", "exfat", "test-support"]
+
+[[test]]
 name = "os_images"
 required-features = ["fat32", "exfat"]
 

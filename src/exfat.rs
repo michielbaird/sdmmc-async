@@ -51,70 +51,95 @@ impl Directory {
     }
 }
 
+/// What the boot region says about the volume.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Geometry {
+    fat_start: u32,
+    cluster_heap_start: u32,
+    cluster_count: u32,
+    root_cluster: u32,
+    sectors_per_cluster_shift: u8,
+}
+
+/// Reads and validates the boot region of the volume at `partition_start`, without taking the device: the device is a large
+/// value in some cards, and an async function that owns it holds it for as long as the future lives. `buffer` is scratch
+/// for the sectors it reads.
+pub(crate) async fn probe<D: BlockDevice>(
+    device: &mut D,
+    partition_start: u32,
+    buffer: &mut [u8; BLOCK_SIZE],
+) -> Result<Geometry, Error<D::Error>> {
+    let BootFields {
+        bytes_per_sector_shift,
+        sectors_per_cluster_shift,
+        num_fats,
+        volume_length,
+        fat_offset,
+        fat_length,
+        cluster_heap_offset,
+        cluster_count,
+        root_cluster,
+    } = match verified_boot(device, partition_start, 0, buffer).await {
+        Ok(fields) => fields,
+        Err(Error::BadBootSector) => verified_boot(device, partition_start, 12, buffer).await?,
+        Err(other) => return Err(other),
+    };
+
+    if bytes_per_sector_shift != 9 {
+        return Err(Error::Unsupported);
+    }
+    if sectors_per_cluster_shift > 16 || num_fats == 0 || num_fats > 2 {
+        return Err(Error::BadGeometry);
+    }
+    if fat_offset < 24 || fat_length == 0 || cluster_count == 0 {
+        return Err(Error::BadGeometry);
+    }
+    let fat_end = u64::from(fat_offset) + u64::from(fat_length) * u64::from(num_fats);
+    if fat_end > u64::from(cluster_heap_offset) {
+        return Err(Error::BadGeometry);
+    }
+    let heap_end =
+        u64::from(cluster_heap_offset) + (u64::from(cluster_count) << sectors_per_cluster_shift);
+    if heap_end > volume_length {
+        return Err(Error::BadGeometry);
+    }
+    let blocks = device.num_blocks().await.map_err(Error::Device)?;
+    if u64::from(partition_start) + volume_length > u64::from(blocks) {
+        return Err(Error::BadGeometry);
+    }
+    if u64::from(root_cluster) < 2 || u64::from(root_cluster) >= u64::from(cluster_count) + 2 {
+        return Err(Error::BadGeometry);
+    }
+    let fat_bytes = u64::from(fat_length) * BLOCK_SIZE as u64;
+    if fat_bytes / 4 < u64::from(cluster_count) + 2 {
+        return Err(Error::BadGeometry);
+    }
+
+    Ok(Geometry {
+        fat_start: fat_offset,
+        cluster_heap_start: cluster_heap_offset,
+        cluster_count,
+        root_cluster,
+        sectors_per_cluster_shift,
+    })
+}
+
 impl<D: BlockDevice> Volume<D> {
-    pub async fn mount_at(mut device: D, partition_start: u32) -> Result<Self, Error<D::Error>> {
-        let boot = match verified_boot(&mut device, partition_start, 0).await {
-            Ok(boot) => boot,
-            Err(Error::BadBootSector) => verified_boot(&mut device, partition_start, 12).await?,
-            Err(other) => return Err(other),
-        };
-
-        let bytes_per_sector_shift = boot[108];
-        let sectors_per_cluster_shift = boot[109];
-        let num_fats = boot[110];
-        let volume_length = u64::from_le_bytes([
-            boot[72], boot[73], boot[74], boot[75], boot[76], boot[77], boot[78], boot[79],
-        ]);
-        let fat_offset = u32::from_le_bytes([boot[80], boot[81], boot[82], boot[83]]);
-        let fat_length = u32::from_le_bytes([boot[84], boot[85], boot[86], boot[87]]);
-        let cluster_heap_offset = u32::from_le_bytes([boot[88], boot[89], boot[90], boot[91]]);
-        let cluster_count = u32::from_le_bytes([boot[92], boot[93], boot[94], boot[95]]);
-        let root_cluster = u32::from_le_bytes([boot[96], boot[97], boot[98], boot[99]]);
-
-        if bytes_per_sector_shift != 9 {
-            return Err(Error::Unsupported);
-        }
-        if sectors_per_cluster_shift > 16 || num_fats == 0 || num_fats > 2 {
-            return Err(Error::BadGeometry);
-        }
-        if fat_offset < 24 || fat_length == 0 || cluster_count == 0 {
-            return Err(Error::BadGeometry);
-        }
-        let fat_end = u64::from(fat_offset) + u64::from(fat_length) * u64::from(num_fats);
-        if fat_end > u64::from(cluster_heap_offset) {
-            return Err(Error::BadGeometry);
-        }
-        let heap_end = u64::from(cluster_heap_offset)
-            + (u64::from(cluster_count) << sectors_per_cluster_shift);
-        if heap_end > volume_length {
-            return Err(Error::BadGeometry);
-        }
-        let blocks = device.num_blocks().await.map_err(Error::Device)?;
-        if u64::from(partition_start) + volume_length > u64::from(blocks) {
-            return Err(Error::BadGeometry);
-        }
-        if u64::from(root_cluster) < 2 || u64::from(root_cluster) >= u64::from(cluster_count) + 2 {
-            return Err(Error::BadGeometry);
-        }
-        let fat_bytes = u64::from(fat_length) * BLOCK_SIZE as u64;
-        if fat_bytes / 4 < u64::from(cluster_count) + 2 {
-            return Err(Error::BadGeometry);
-        }
-
-        Ok(Self {
+    pub(crate) fn new(device: D, partition_start: u32, geometry: Geometry) -> Self {
+        Self {
             device,
             partition_start,
-            fat_start: fat_offset,
-            cluster_heap_start: cluster_heap_offset,
-            cluster_count,
-            root_cluster,
-            sectors_per_cluster_shift,
+            fat_start: geometry.fat_start,
+            cluster_heap_start: geometry.cluster_heap_start,
+            cluster_count: geometry.cluster_count,
+            root_cluster: geometry.root_cluster,
+            sectors_per_cluster_shift: geometry.sectors_per_cluster_shift,
             cache: Cache {
                 sector: 0,
                 valid: false,
                 data: [0; BLOCK_SIZE],
             },
-        })
+        }
     }
 
     pub(crate) fn into_device(self) -> D {
@@ -505,39 +530,60 @@ impl<D: BlockDevice> Volume<D> {
     }
 }
 
+/// The fields of a verified boot sector that the volume uses.
+struct BootFields {
+    bytes_per_sector_shift: u8,
+    sectors_per_cluster_shift: u8,
+    num_fats: u8,
+    volume_length: u64,
+    fat_offset: u32,
+    fat_length: u32,
+    cluster_heap_offset: u32,
+    cluster_count: u32,
+    root_cluster: u32,
+}
+
+/// Reads the main (`start` 0) or backup (`start` 12) boot region and checks its checksum. One sector buffer serves every
+/// read: the fields are copied out of the boot sector before the buffer is reused for the rest of the region.
 async fn verified_boot<D: BlockDevice>(
     device: &mut D,
     partition_start: u32,
     start: u32,
-) -> Result<[u8; BLOCK_SIZE], Error<D::Error>> {
-    let mut boot = [0u8; BLOCK_SIZE];
-    let sector = partition_start
+    buffer: &mut [u8; BLOCK_SIZE],
+) -> Result<BootFields, Error<D::Error>> {
+    let base = partition_start
         .checked_add(start)
         .ok_or(Error::BadGeometry)?;
     device
-        .read_block(sector, &mut boot)
+        .read_block(base, buffer)
         .await
         .map_err(Error::Device)?;
-    if &boot[3..11] != b"EXFAT   " || boot[510] != 0x55 || boot[511] != 0xaa {
+    if &buffer[3..11] != b"EXFAT   " || buffer[510] != 0x55 || buffer[511] != 0xaa {
         return Err(Error::BadBootSector);
     }
+    let fields = BootFields {
+        bytes_per_sector_shift: buffer[108],
+        sectors_per_cluster_shift: buffer[109],
+        num_fats: buffer[110],
+        volume_length: u64::from_le_bytes(buffer[72..80].try_into().unwrap()),
+        fat_offset: u32::from_le_bytes(buffer[80..84].try_into().unwrap()),
+        fat_length: u32::from_le_bytes(buffer[84..88].try_into().unwrap()),
+        cluster_heap_offset: u32::from_le_bytes(buffer[88..92].try_into().unwrap()),
+        cluster_count: u32::from_le_bytes(buffer[92..96].try_into().unwrap()),
+        root_cluster: u32::from_le_bytes(buffer[96..100].try_into().unwrap()),
+    };
 
+    // The checksum covers sectors 0 to 10, skipping the volume flags and the percent in use of the first.
     let mut checksum = 0u32;
     for index in 0..11u32 {
-        let mut sector_data = [0u8; BLOCK_SIZE];
-        if index == 0 {
-            sector_data.copy_from_slice(&boot);
-        } else {
-            let sector = partition_start
-                .checked_add(start)
-                .and_then(|base| base.checked_add(index))
-                .ok_or(Error::BadGeometry)?;
+        if index != 0 {
+            let sector = base.checked_add(index).ok_or(Error::BadGeometry)?;
             device
-                .read_block(sector, &mut sector_data)
+                .read_block(sector, buffer)
                 .await
                 .map_err(Error::Device)?;
         }
-        for (offset, &byte) in sector_data.iter().enumerate() {
+        for (offset, &byte) in buffer.iter().enumerate() {
             if index == 0 && (offset == 106 || offset == 107 || offset == 112) {
                 continue;
             }
@@ -545,18 +591,14 @@ async fn verified_boot<D: BlockDevice>(
         }
     }
 
-    let sector = partition_start
-        .checked_add(start)
-        .and_then(|base| base.checked_add(11))
-        .ok_or(Error::BadGeometry)?;
-    let mut stored = [0u8; BLOCK_SIZE];
+    let sector = base.checked_add(11).ok_or(Error::BadGeometry)?;
     device
-        .read_block(sector, &mut stored)
+        .read_block(sector, buffer)
         .await
         .map_err(Error::Device)?;
-    let stored = u32::from_le_bytes([stored[0], stored[1], stored[2], stored[3]]);
+    let stored = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
     if checksum != stored {
         return Err(Error::BadBootSector);
     }
-    Ok(boot)
+    Ok(fields)
 }

@@ -39,6 +39,24 @@ let read = volume.read_file(&mut file, &mut buffer).await?;
 
 [`examples/rp2040`](https://github.com/michielbaird/sdmmc-async/tree/main/examples/rp2040) (Raspberry Pi Pico) and [`examples/rp2350`](https://github.com/michielbaird/sdmmc-async/tree/main/examples/rp2350) (Pico 2) are Embassy programs that bring up a card on SPI0, list its root directory and print a file. Each is its own crate (`cd examples/rp2040 && cargo run --release`, with a probe and `probe-rs`); the wiring is at the top of its `main.rs`. CI only builds them; both have been run on a Pico and a Pico 2 with an SDHC card formatted exFAT or FAT32.
 
+## Memory
+
+Everything here is `async`, so what an operation needs while it waits is part of its future, and a future lives wherever you await it (in Embassy, in the task's arena). Sizes measured on `thumbv6m-none-eabi`, release, rustc 1.100.0, `SpiSdCard` over an RP2040 `Spi` in an `ExclusiveDevice`, FAT32 and exFAT both built, with `RUSTC_BOOTSTRAP=1 cargo rustc --release -- -Zprint-type-sizes`:
+
+| Future | Bytes |
+|---|---|
+| `SpiSdCard::new()` | 3,040 |
+| `Volume::mount()` | 3,704 |
+| `Volume::open_file()` | 1,416 |
+| `Volume::next_entry()` | 1,232 |
+| `Volume::read_file()` | 536 |
+
+The card itself, `SpiSdCard`, is 2,588 bytes of which 2,571 are the scratch buffer one read uses. It has to be that big: a card's delay before it starts a block is fixed in time, so in bytes it grows with the SPI clock, and on the card tried at 16 MHz most reads had more than 512 idle bytes before the data and the longest had 1,661. The buffer holds those clocks so that chip select stays low through the whole read. A smaller buffer would put fast clocks back on the polling fallback, which strict cards do not tolerate.
+
+`mount` holds the card once, plus about 1 KB of work space (a mount used to be 15.5 KB because each layer held its own copy of the card). The tests in `tests/future_size.rs` fail if a future grows past those shapes.
+
+A mounted `Volume<SpiSdCard<..>>` is 3,136 bytes (the card, a 512-byte sector cache and the geometry). For Embassy, a task that holds a volume and awaits one operation at a time needs, in its arena, the volume, the largest future it awaits (`mount` at 3.7 KB, otherwise about 1.4 KB) and its own variables. Mounting in the same task that keeps the volume therefore needs roughly 3.1 KB + 3.7 KB before your own buffers: more than Embassy's default `task-arena-size`, which you raise with the `task-arena-size-*` feature of `embassy-executor`.
+
 ## Limits
 
 - Read-only: no writing, no formatting.
