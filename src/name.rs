@@ -63,7 +63,7 @@ impl core::fmt::Debug for Name {
     }
 }
 
-/// Whether `name` can be stored on FAT32 or exFAT at all: 1 to 255 UTF-16 units, no control characters or any of
+/// Whether `name` can be stored on FAT32 or exFAT at all: 1 to 255 UTF-16 units (a limit `check_name` tightens to bytes), no control characters or any of
 /// `\ / : * ? " < > |`, and no trailing space or dot.
 #[cfg(feature = "write")]
 pub(crate) fn is_valid_name(name: &str) -> bool {
@@ -76,4 +76,17 @@ pub(crate) fn is_valid_name(name: &str) -> bool {
     !name
         .chars()
         .any(|c| (c as u32) < 0x20 || "\\/:*?\"<>|".contains(c))
+}
+
+/// The name checks of every operation that creates one: at most `MAX_NAME` bytes of UTF-8 (so that this crate can read
+/// back what it writes), and valid on both filesystems.
+#[cfg(feature = "write")]
+pub(crate) fn check_name<E>(name: &str) -> Result<(), crate::Error<E>> {
+    if name.len() > MAX_NAME {
+        return Err(crate::Error::NameTooLong);
+    }
+    if !is_valid_name(name) {
+        return Err(crate::Error::InvalidName);
+    }
+    Ok(())
 }

@@ -1,8 +1,9 @@
 //! Writing FAT32: the FAT, the allocator, file data and the directory entries.
 //!
 //! Every write goes straight to the device (the one-sector cache is updated in step), so there is nothing to lose
-//! between calls except what the caller has not flushed. The order of writes is data first, then the FAT chain, then the
-//! directory entry that makes the new size visible, so a cut in power loses the last write, not the volume.
+//! between calls except what the caller has not flushed. A new cluster is taken in the FAT first, then the data goes into
+//! it, then the directory entry that makes the new size visible is written. A cut in power therefore leaves, at worst, a
+//! cluster taken that nothing refers to, never an entry that refers to data that is not there.
 
 use super::{Geometry, Volume, FAT32_EOC};
 use crate::time::Timestamp;
@@ -25,6 +26,9 @@ pub(super) struct WriterState {
     fsinfo_sector: u16,
     /// The volume has been marked as not cleanly unmounted.
     dirty: bool,
+    /// It was already marked so when this mount began (a previous writer did not finish): `sync` leaves it that way, as a
+    /// checker should be the one to say it is fine.
+    was_dirty: bool,
     /// Where the next search for a free cluster starts.
     next_free: u32,
     /// The free cluster count from the FSInfo sector, when the sector is valid and the count known.
@@ -42,6 +46,7 @@ impl WriterState {
             active_fat: geometry.active_fat,
             fsinfo_sector: geometry.fsinfo_sector,
             dirty: false,
+            was_dirty: false,
             next_free: 2,
             free_count: None,
             fsinfo_valid: false,
@@ -119,7 +124,8 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         }
         self.load_fsinfo().await?;
         let entry = self.fat_entry(1).await?;
-        if entry & CLEAN_SHUTDOWN != 0 {
+        self.writer.was_dirty = entry & CLEAN_SHUTDOWN == 0;
+        if !self.writer.was_dirty {
             self.set_fat_entry(1, entry & !CLEAN_SHUTDOWN).await?;
         }
         self.writer.dirty = true;
@@ -165,8 +171,10 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             })
             .await?;
         }
-        let entry = self.fat_entry(1).await?;
-        self.set_fat_entry(1, entry | CLEAN_SHUTDOWN).await?;
+        if !self.writer.was_dirty {
+            let entry = self.fat_entry(1).await?;
+            self.set_fat_entry(1, entry | CLEAN_SHUTDOWN).await?;
+        }
         self.writer.dirty = false;
         Ok(())
     }
@@ -304,7 +312,11 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             let offset = file.cursor % cluster_bytes;
             let sector = self.cluster_sector(file.cluster)? + (offset / BLOCK_SIZE as u64) as u32;
             let within = (offset % BLOCK_SIZE as u64) as usize;
-            let take = (BLOCK_SIZE - within).min(data.len() - done);
+            // A file cannot grow past 4 GiB less one byte.
+            let room = u64::from(u32::MAX) - file.cursor;
+            let take = (BLOCK_SIZE - within)
+                .min(data.len() - done)
+                .min(room as usize);
             let chunk = &data[done..done + take];
             if take == BLOCK_SIZE {
                 let mut block = [0u8; BLOCK_SIZE];
@@ -424,5 +436,46 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             self.seek(file, target).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::testing::{fat32_image, RamCard};
+
+    fn block_on<F: core::future::Future>(future: F) -> F::Output {
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut future = core::pin::pin!(future);
+        loop {
+            if let core::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    /// A write that would cross 4 GiB less one byte is cut short there, and the next one is refused.
+    #[test]
+    fn a_write_stops_at_four_gib_less_one_byte() {
+        let image = fat32_image(false, &[]);
+        let mut volume = block_on(crate::Volume::mount(RamCard::new(image))).unwrap();
+        let mut file = block_on(volume.create_file("BIG.BIN")).unwrap();
+        // Put the file's position next to the limit without writing 4 GiB: give it one real cluster and say it is the last
+        // of a chain that long.
+        block_on(volume.write_file(&mut file, b"x")).unwrap();
+        let cluster = file.first_cluster;
+        let near = u64::from(u32::MAX) - 1;
+        file.first_cluster = cluster;
+        file.cluster = cluster;
+        file.size = near;
+        file.cursor = near;
+        file.clusters_walked = (near / 512) as u32;
+        let written = block_on(volume.write_file(&mut file, b"abcd")).unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(file.size(), u64::from(u32::MAX));
+        assert!(matches!(
+            block_on(volume.write_file(&mut file, b"e")),
+            Err(Error::FileTooLarge)
+        ));
     }
 }

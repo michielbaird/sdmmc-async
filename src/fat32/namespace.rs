@@ -2,7 +2,7 @@
 
 use super::write::SHORT_FREE;
 use super::{short_checksum, Directory, EntryLoc, Volume, ATTR_DIRECTORY, ATTR_LFN};
-use crate::name::{is_valid_name as valid_name, MAX_NAME};
+use crate::name::{check_name, MAX_NAME};
 use crate::time::Timestamp;
 use crate::{BlockDevice, BlockWrite, Error, File, BLOCK_SIZE};
 
@@ -21,6 +21,13 @@ struct NamePlan {
     needs_long_name: bool,
     /// The 8.3 form lost something and needs a `~N` tail to be unique.
     lossy: bool,
+}
+
+/// Whether two directory positions are the same entry.
+fn same_place(a: &Directory, b: &Directory) -> bool {
+    a.cluster == b.cluster
+        && a.sector_in_cluster == b.sector_in_cluster
+        && a.entry_in_sector == b.entry_in_sector
 }
 
 fn valid_short_char(character: char) -> bool {
@@ -285,10 +292,13 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
     }
 
     /// Whether a directory has an entry whose 8.3 name is `short`.
+    ///
+    /// `ignore` is an entry that is about to be replaced (a rename's old name), which does not count.
     async fn short_name_taken(
         &mut self,
         start: u32,
         short: &[u8; 11],
+        ignore: Option<&EntryLoc>,
     ) -> Result<bool, Error<D::Error>> {
         let mut at = Directory::new(start);
         loop {
@@ -296,7 +306,8 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             if raw[0] == 0x00 {
                 return Ok(false);
             }
-            if raw[0] != SHORT_FREE && raw[11] != ATTR_LFN && raw[..11] == short[..] {
+            let ignored = ignore.is_some_and(|loc| same_place(&loc.short, &at));
+            if !ignored && raw[0] != SHORT_FREE && raw[11] != ATTR_LFN && raw[..11] == short[..] {
                 return Ok(true);
             }
             if !self.step(&mut at).await? {
@@ -392,8 +403,13 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         &mut self,
         directory: u32,
         plan: &NamePlan,
+        ignore: Option<&EntryLoc>,
     ) -> Result<[u8; 11], Error<D::Error>> {
-        if !plan.lossy && !self.short_name_taken(directory, &plan.short).await? {
+        if !plan.lossy
+            && !self
+                .short_name_taken(directory, &plan.short, ignore)
+                .await?
+        {
             return Ok(plan.short);
         }
         let base_length = plan.short[..8]
@@ -408,7 +424,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             short[..8].fill(b' ');
             short[..keep].copy_from_slice(&plan.short[..keep]);
             short[keep..keep + tail_length].copy_from_slice(&digits[..tail_length]);
-            if !self.short_name_taken(directory, &short).await? {
+            if !self.short_name_taken(directory, &short, ignore).await? {
                 return Ok(short);
             }
         }
@@ -416,13 +432,19 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
     }
 
     /// Adds an entry for `name` to a directory and returns where it landed.
+    ///
+    /// With `replace` (a rename's old entries), a new set of the same size that lies within one sector, in the same
+    /// directory, is written over the old one: one sector write, so a cut in power leaves either name and never both.
+    /// The flag returned says that happened, and that the old entries must not be deleted. Otherwise the new set goes
+    /// in a free place and the caller deletes the old.
     async fn add_entry(
         &mut self,
         directory: u32,
         name: &str,
         fresh: Fresh<'_>,
         now: Timestamp,
-    ) -> Result<EntryLoc, Error<D::Error>> {
+        replace: Option<&EntryLoc>,
+    ) -> Result<(EntryLoc, bool), Error<D::Error>> {
         let Fresh {
             attributes,
             first_cluster,
@@ -430,19 +452,17 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             template,
         } = fresh;
         let plan = plan_name(name);
-        let short = self.pick_short_name(directory, &plan).await?;
+        let short = self.pick_short_name(directory, &plan, replace).await?;
+        // A numeric tail makes a short name that is not the name: it needs long-name entries too.
+        let long_name = plan.needs_long_name || short != plan.short;
         // The case bits only describe a short name that is the name itself.
-        let case_flags = if plan.needs_long_name {
-            0
-        } else {
-            plan.case_flags
-        };
+        let case_flags = if long_name { 0 } else { plan.case_flags };
         let mut set = [[0u8; 32]; MAX_SET];
         let new = NewEntry {
             name,
             short,
             case_flags,
-            long_name: plan.needs_long_name,
+            long_name,
             attributes,
             first_cluster,
             size,
@@ -454,14 +474,31 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             set[count - 1][13..20].copy_from_slice(&template[13..20]);
             set[count - 1][22..26].copy_from_slice(&template[22..26]);
         }
+        let entries_per_sector = BLOCK_SIZE as u32 / 32;
+        if let Some(old) = replace {
+            if old.parent == directory
+                && usize::from(old.count) == count
+                && old.first.entry_in_sector + count as u32 <= entries_per_sector
+            {
+                let short_at = self.write_set(&old.first, &set[..count]).await?;
+                let loc = EntryLoc {
+                    first: old.first,
+                    short: short_at,
+                    count: count as u8,
+                    parent: directory,
+                };
+                return Ok((loc, true));
+            }
+        }
         let first = self.find_free_run(directory, count).await?;
         let short_at = self.write_set(&first, &set[..count]).await?;
-        Ok(EntryLoc {
+        let loc = EntryLoc {
             first,
             short: short_at,
             count: count as u8,
             parent: directory,
-        })
+        };
+        Ok((loc, false))
     }
 
     /// Fails with `AlreadyExists` when the directory has `name` (ignoring case), as a long name or an 8.3 name.
@@ -479,9 +516,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         now: Timestamp,
     ) -> Result<File, Error<D::Error>> {
         let (directory, name) = self.resolve_parent(path, None).await?;
-        if !valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         self.require_absent(directory, name).await?;
         self.mark_dirty().await?;
         let loc = self
@@ -495,8 +530,10 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
                     template: None,
                 },
                 now,
+                None,
             )
-            .await?;
+            .await?
+            .0;
         Ok(File {
             first_cluster: 0,
             cluster: 0,
@@ -516,9 +553,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         now: Timestamp,
     ) -> Result<(), Error<D::Error>> {
         let (parent, name) = self.resolve_parent(path, None).await?;
-        if !valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         self.require_absent(parent, name).await?;
         self.mark_dirty().await?;
         // The new directory is ready (with `.` and `..`) before it is linked into its parent.
@@ -560,6 +595,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
                     template: None,
                 },
                 now,
+                None,
             )
             .await
         {
@@ -637,19 +673,14 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         let old = entry.loc.fat32().ok_or(Error::InvalidOperation)?;
         let forbidden = entry.is_directory.then_some(entry.first_cluster);
         let (directory, name) = self.resolve_parent(to, forbidden).await?;
-        if !valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         match self.find_in(directory, name).await {
             Ok(existing) => {
                 // Renaming an entry to the same name in another case is allowed.
-                let same = matches!(
-                    existing.loc,
-                    crate::fs::EntryLoc::Fat32(other)
-                        if other.short.cluster == old.short.cluster
-                            && other.short.sector_in_cluster == old.short.sector_in_cluster
-                            && other.short.entry_in_sector == old.short.entry_in_sector
-                );
+                let same = existing
+                    .loc
+                    .fat32()
+                    .is_some_and(|other| same_place(&other.short, &old.short));
                 if !same {
                     return Err(Error::AlreadyExists);
                 }
@@ -661,21 +692,24 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         let raw = self.raw_entry(&old.short).await?;
         let size = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
 
-        // The new entries go in before the old ones come out, so a cut in power can leave the file under both names but never
-        // under neither.
+        // Where it can, the new name is written over the old one in a single sector write. Otherwise the new entries go in
+        // before the old ones come out: a cut in power then leaves the file under both names (which a checker calls a
+        // cross-link and may truncate), never under neither.
         let attributes = raw[11];
-        self.add_entry(
-            directory,
-            name,
-            Fresh {
-                attributes,
-                first_cluster: entry.first_cluster,
-                size,
-                template: Some(&raw),
-            },
-            now,
-        )
-        .await?;
+        let (_, in_place) = self
+            .add_entry(
+                directory,
+                name,
+                Fresh {
+                    attributes,
+                    first_cluster: entry.first_cluster,
+                    size,
+                    template: Some(&raw),
+                },
+                now,
+                Some(&old),
+            )
+            .await?;
         if entry.is_directory && directory != old.parent {
             let up = if directory == self.root_cluster {
                 0
@@ -689,7 +723,9 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
             })
             .await?;
         }
-        self.delete_set(&old).await?;
+        if !in_place {
+            self.delete_set(&old).await?;
+        }
         Ok(())
     }
 }

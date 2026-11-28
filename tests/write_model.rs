@@ -35,6 +35,8 @@ const NAMES: &[&str] = &[
     "dir1",
     "Dir2",
     "another-directory-with-a-long-name",
+    // 240 bytes of 3-byte characters: near the longest name that can be read back.
+    "日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語.dat",
 ];
 
 fn key(path: &str) -> String {
@@ -69,6 +71,25 @@ impl Model {
     fn exists(&self, path: &str) -> bool {
         self.dirs.contains_key(&key(path)) || self.files.contains_key(&key(path))
     }
+}
+
+/// The name with the case of its ASCII letters swapped (the last component only).
+fn swap_case(path: &str) -> String {
+    let (dir, name) = match path.rfind('/') {
+        Some(at) => (&path[..=at], &path[at + 1..]),
+        None => ("", path),
+    };
+    let swapped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    format!("{dir}{swapped}")
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -286,17 +307,25 @@ fn run(mut volume: Vol, seed: u64, operations: usize) -> (Vol, [usize; 8]) {
                 }
             }
             _ => {
-                // Rename a file to a new name somewhere.
+                // Rename a file: to a new name somewhere, or (a third of the time) to the same name in another case, or to
+                // itself.
                 if let Some(target) = files
                     .get(random.below(files.len().max(1) as u32) as usize)
                     .cloned()
                 {
-                    if !model.exists(&path) {
-                        block_on(volume.rename(&target, &path)).unwrap_or_else(|e| {
-                            panic!("{context}: rename {target} -> {path}: {e:?}")
+                    let variant = random.below(3);
+                    let to = match variant {
+                        0 => target.clone(),
+                        1 => swap_case(&target),
+                        _ => path.clone(),
+                    };
+                    let free = variant < 2 || !model.exists(&to);
+                    if free {
+                        block_on(volume.rename(&target, &to)).unwrap_or_else(|e| {
+                            panic!("{context}: rename {target} -> {to}: {e:?}")
                         });
                         let (_, content) = model.files.remove(&key(&target)).unwrap();
-                        model.files.insert(key(&path), (path, content));
+                        model.files.insert(key(&to), (to, content));
                         model.ran[7] += 1;
                     }
                 }

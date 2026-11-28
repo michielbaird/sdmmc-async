@@ -151,7 +151,7 @@ fn invalid_names_are_refused() {
     let long = "x".repeat(256);
     assert!(matches!(
         block_on(volume.create_file(&long)),
-        Err(Error::InvalidName)
+        Err(Error::NameTooLong)
     ));
     let longest = "y".repeat(255);
     put(&mut volume, &longest, b"ok");
@@ -343,4 +343,48 @@ fn a_file_created_then_written_to_later_through_open_file_keeps_its_name() {
     block_on(volume.flush_file(&mut file)).unwrap();
     let mut volume = remount(volume);
     assert_eq!(get(&mut volume, "later.txt"), b"now");
+}
+
+#[test]
+fn renaming_to_the_same_name_or_a_new_case_keeps_the_file_reachable() {
+    for (from, to) in [
+        ("NAME.TXT", "NAME.TXT"),
+        ("NAME.TXT", "name.txt"),
+        ("name.txt", "NAME.TXT"),
+        ("Mixed-Case.Txt", "Mixed-Case.Txt"),
+        ("Mixed-Case.Txt", "mixed-case.txt"),
+    ] {
+        let mut volume = fresh();
+        put(&mut volume, from, b"data");
+        block_on(volume.rename(from, to)).unwrap_or_else(|e| panic!("{from} -> {to}: {e:?}"));
+        let mut volume = remount(volume);
+        assert_eq!(names(&mut volume, ""), [to], "{from} -> {to}");
+        assert_eq!(get(&mut volume, to), b"data", "{from} -> {to}");
+    }
+}
+
+#[test]
+fn names_are_limited_to_255_bytes_so_that_they_can_be_read_back() {
+    let mut volume = fresh();
+    // 100 characters of 3 bytes each: 300 bytes, 100 UTF-16 units.
+    let too_long = "日".repeat(100);
+    assert!(matches!(
+        block_on(volume.create_file(&too_long)),
+        Err(Error::NameTooLong)
+    ));
+    assert!(matches!(
+        block_on(volume.create_dir(&too_long)),
+        Err(Error::NameTooLong)
+    ));
+    put(&mut volume, "short.txt", b"x");
+    assert!(matches!(
+        block_on(volume.rename("short.txt", &too_long)),
+        Err(Error::NameTooLong)
+    ));
+    // The longest that fits: 85 characters of 3 bytes is 255 bytes.
+    let longest = "日".repeat(85);
+    put(&mut volume, &longest, b"ok");
+    let mut volume = remount(volume);
+    assert_eq!(get(&mut volume, &longest), b"ok");
+    assert_eq!(names(&mut volume, "").len(), 2);
 }

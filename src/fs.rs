@@ -30,7 +30,6 @@ impl EntryLoc {
     }
 
     #[cfg(feature = "exfat")]
-    #[allow(dead_code)]
     pub(crate) fn exfat(self) -> Option<exfat::EntryLoc> {
         match self {
             EntryLoc::ExFat(loc) => Some(loc),
@@ -43,6 +42,9 @@ impl EntryLoc {
 /// An open file. It is plain data: the `Volume` owns the device and performs
 /// the reads, so the file handle can be stored anywhere without borrowing the
 /// filesystem.
+///
+/// A handle belongs to the volume that opened it. Using it on another volume reads or (with `write`) overwrites unrelated
+/// places on that volume's card. After the file is removed or renamed, or the volume is unmounted, it must not be used.
 #[derive(Clone, Copy, Debug)]
 pub struct File {
     pub(crate) first_cluster: u32,
@@ -284,7 +286,8 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
     }
 
     /// Sets the file's length: shorter frees the clusters past it, longer fills with zeros. A position past the new end
-    /// moves to it. Call `flush_file` afterwards.
+    /// moves to it. Call `flush_file` afterwards. When lengthening runs out of space it fails with `Error::NoSpace` having
+    /// grown the file as far as it could; the file's size says how far.
     pub async fn set_len(&mut self, file: &mut File, length: u64) -> Result<(), Error<D::Error>> {
         let now = (self.clock)();
         on_volume!(&mut self.inner, volume => volume.set_len(file, length, now).await)
@@ -323,7 +326,9 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
     }
 
     /// Records that the volume was unmounted cleanly and updates its free-space information. Call it when done writing;
-    /// until then a PC that mounts the card will offer to check it.
+    /// until then a PC that mounts the card will offer to check it. It does not flush open files: call `flush_file` on each
+    /// first, or a file's new size is lost. A volume that was already marked in use when it was mounted (a writer before
+    /// this one did not finish) stays marked, for a checker to clear.
     pub async fn sync(&mut self) -> Result<(), Error<D::Error>> {
         on_volume!(&mut self.inner, volume => volume.sync().await)
     }

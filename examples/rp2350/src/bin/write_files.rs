@@ -71,7 +71,9 @@ async fn write_pattern<D: BlockDevice + BlockWrite>(
         for (index, byte) in buffer[..take].iter_mut().enumerate() {
             *byte = pattern(at + index, seed);
         }
-        volume.write_file(file, &buffer[..take]).await?;
+        if volume.write_file(file, &buffer[..take]).await? != take {
+            return Err(Error::NoSpace);
+        }
         at += take;
     }
     Ok(())
@@ -111,10 +113,50 @@ async fn main(_spawner: Spawner) {
     }
 
     let started = Instant::now();
-    volume.create_dir("SDTEST").await.unwrap();
+    let outcome = exercise(&mut volume).await;
+    // Whatever happened, leave the card as found (a failed run would otherwise leave SDTEST behind, and the next run would
+    // refuse to start).
+    for path in [
+        "SDTEST/renamed.bin",
+        "SDTEST/a-rather-long-file-name-for-a-big-file.bin",
+        "SDTEST/log.txt",
+    ] {
+        let _ = volume.remove_file(path).await;
+    }
+    let _ = volume.remove_dir("SDTEST").await;
+    let synced = volume.sync().await.is_ok();
+    let gone = volume.open_dir("SDTEST").await.is_err();
+    info!("cleaned up: {}", gone && synced);
+
+    let mut root = volume.open_root();
+    while let Ok(Some(entry)) = volume.next_entry(&mut root).await {
+        info!(
+            "{} {}",
+            if entry.is_directory { "dir " } else { "file" },
+            entry.name.as_str()
+        );
+    }
+    match outcome {
+        Ok(true) if gone && synced => {
+            info!("done in {} ms: ALL GOOD", started.elapsed().as_millis())
+        }
+        Ok(_) => warn!(
+            "done in {} ms: PROBLEM (a check failed)",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => warn!("failed: {}", defmt::Debug2Format(&error)),
+    }
+}
+
+/// Writes, renames, shortens and reads back; `Ok(true)` when every comparison matched.
+async fn exercise<D: BlockDevice + BlockWrite>(
+    volume: &mut Volume<D>,
+) -> Result<bool, Error<D::Error>> {
+    let started = Instant::now();
+    volume.create_dir("SDTEST").await?;
 
     // A log: many small appends, flushed every so often, as a data logger would.
-    let mut log = volume.create_file("SDTEST/log.txt").await.unwrap();
+    let mut log = volume.create_file("SDTEST/log.txt").await?;
     for line in 0..300u32 {
         let mut text = [b' '; 40];
         text[..5].copy_from_slice(b"line ");
@@ -124,12 +166,15 @@ async fn main(_spawner: Spawner) {
             value /= 10;
         }
         text[39] = b'\n';
-        volume.write_file(&mut log, &text).await.unwrap();
+        // `write_file` can write less than asked when the volume is full: that is an error here.
+        if volume.write_file(&mut log, &text).await? != text.len() {
+            return Err(Error::NoSpace);
+        }
         if line % 50 == 49 {
-            volume.flush_file(&mut log).await.unwrap();
+            volume.flush_file(&mut log).await?;
         }
     }
-    volume.flush_file(&mut log).await.unwrap();
+    volume.flush_file(&mut log).await?;
     info!(
         "log written: {} bytes, {} ms",
         log.size(),
@@ -140,12 +185,9 @@ async fn main(_spawner: Spawner) {
     let big_started = Instant::now();
     let mut big = volume
         .create_file("SDTEST/a-rather-long-file-name-for-a-big-file.bin")
-        .await
-        .unwrap();
-    write_pattern(&mut volume, &mut big, 200_000, 7)
-        .await
-        .unwrap();
-    volume.flush_file(&mut big).await.unwrap();
+        .await?;
+    write_pattern(volume, &mut big, 200_000, 7).await?;
+    volume.flush_file(&mut big).await?;
     let millis = big_started.elapsed().as_millis().max(1);
     info!(
         "big file written: {} bytes, {} ms ({} KiB/s)",
@@ -154,9 +196,8 @@ async fn main(_spawner: Spawner) {
         200_000 * 1000 / 1024 / millis
     );
 
-    let mut ok = true;
-    ok &= matches(
-        &mut volume,
+    let mut ok = matches(
+        volume,
         "SDTEST/a-rather-long-file-name-for-a-big-file.bin",
         200_000,
         7,
@@ -170,52 +211,23 @@ async fn main(_spawner: Spawner) {
             "SDTEST/a-rather-long-file-name-for-a-big-file.bin",
             "SDTEST/renamed.bin",
         )
-        .await
-        .unwrap();
-    let mut renamed = volume.open_file("SDTEST/renamed.bin").await.unwrap();
-    volume.set_len(&mut renamed, 70_000).await.unwrap();
-    volume.flush_file(&mut renamed).await.unwrap();
-    ok &= matches(&mut volume, "SDTEST/renamed.bin", 70_000, 7).await;
+        .await?;
+    let mut renamed = volume.open_file("SDTEST/renamed.bin").await?;
+    volume.set_len(&mut renamed, 70_000).await?;
+    volume.flush_file(&mut renamed).await?;
+    ok &= matches(volume, "SDTEST/renamed.bin", 70_000, 7).await;
     info!("renamed and shortened file reads back: {}", ok);
 
     // The log is still whole.
-    let log_ok = {
-        let mut file = volume.open_file("SDTEST/log.txt").await.unwrap();
-        let mut buffer = [0u8; 40];
-        let mut lines = 0u32;
-        while volume.read_file(&mut file, &mut buffer).await.unwrap() == 40 {
-            if &buffer[..5] != b"line " {
-                break;
-            }
-            lines += 1;
+    let mut file = volume.open_file("SDTEST/log.txt").await?;
+    let mut buffer = [0u8; 40];
+    let mut lines = 0u32;
+    while volume.read_file(&mut file, &mut buffer).await? == 40 {
+        if &buffer[..5] != b"line " {
+            break;
         }
-        lines == 300
-    };
-    info!("log has 300 whole lines: {}", log_ok);
-
-    // Leave the card as found.
-    volume.remove_file("SDTEST/renamed.bin").await.unwrap();
-    volume.remove_file("SDTEST/log.txt").await.unwrap();
-    volume.remove_dir("SDTEST").await.unwrap();
-    volume.sync().await.unwrap();
-    let gone = volume.open_dir("SDTEST").await.is_err();
-    info!("cleaned up: {}", gone);
-
-    let mut root = volume.open_root();
-    while let Ok(Some(entry)) = volume.next_entry(&mut root).await {
-        info!(
-            "{} {}",
-            if entry.is_directory { "dir " } else { "file" },
-            entry.name.as_str()
-        );
+        lines += 1;
     }
-    info!(
-        "done in {} ms: {}",
-        started.elapsed().as_millis(),
-        if ok && log_ok && gone {
-            "ALL GOOD"
-        } else {
-            "PROBLEM"
-        }
-    );
+    info!("log has 300 whole lines: {}", lines == 300);
+    Ok(ok && lines == 300)
 }
