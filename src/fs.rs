@@ -146,47 +146,29 @@ macro_rules! on_volume {
 impl<D: BlockDevice> Volume<D> {
     /// Mounts the volume on `device`, detecting FAT32 or exFAT from the boot sector at block 0 or in the first partition of
     /// an MBR. Fails with `Error::FilesystemNotEnabled` if the card holds a filesystem whose feature is off.
-    pub async fn mount(mut device: D) -> Result<Self, Error<D::Error>> {
-        let mut sector = [0u8; BLOCK_SIZE];
-        device
-            .read_block(0, &mut sector)
-            .await
-            .map_err(Error::Device)?;
-
-        if is_exfat_boot(&sector) {
-            return mount_exfat(device, 0).await;
-        }
-        if is_fat32_boot(&sector) {
-            return mount_fat32(device, 0, sector).await;
-        }
-        if is_fat_boot(&sector) {
-            return Err(Error::Unsupported);
-        }
-
-        let Some(start) = first_partition(&sector) else {
-            // No partition table: a superfloppy FAT32 volume whose boot sector is damaged.
-            let backup = read_backup_boot(&mut device, 0).await;
-            return match backup {
-                Some(backup) => mount_fat32(device, 0, backup).await,
-                None => Err(Error::NoPartition),
-            };
-        };
-        device
-            .read_block(start, &mut sector)
-            .await
-            .map_err(Error::Device)?;
-        if is_exfat_boot(&sector) {
-            return mount_exfat(device, start).await;
-        }
-        if is_fat32_boot(&sector) {
-            return mount_fat32(device, start, sector).await;
-        }
-        if is_fat_boot(&sector) {
-            return Err(Error::Unsupported);
-        }
-        match read_backup_boot(&mut device, start).await {
-            Some(backup) => mount_fat32(device, start, backup).await,
-            None => Err(Error::BadBootSector),
+    ///
+    /// The returned future holds `device` once, and the detection work borrows it. (An `async fn` would hold two copies of
+    /// an argument, which for a card of a few kilobytes is the larger part of the future.)
+    #[allow(clippy::manual_async_fn)] // deliberate, see above
+    pub fn mount(
+        mut device: D,
+    ) -> impl core::future::Future<Output = Result<Self, Error<D::Error>>> {
+        async move {
+            let detected = detect(&mut device).await?;
+            Ok(match detected {
+                #[cfg(feature = "fat32")]
+                Detected::Fat32 { start, geometry } => Volume {
+                    inner: VolumeInner::Fat32(fat32::Volume::new(device, start, geometry)),
+                    #[cfg(feature = "write")]
+                    clock: default_clock,
+                },
+                #[cfg(feature = "exfat")]
+                Detected::ExFat { start, geometry } => Volume {
+                    inner: VolumeInner::ExFat(exfat::Volume::new(device, start, geometry)),
+                    #[cfg(feature = "write")]
+                    clock: default_clock,
+                },
+            })
         }
     }
 
@@ -334,69 +316,128 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
     }
 }
 
-/// Mounts FAT32 from `boot`; if its geometry is damaged, the backup boot sector (sector 6 of the
-/// volume) gets a chance before the error is reported.
+/// What the boot sectors say, found without owning the device.
+enum Detected {
+    #[cfg(feature = "fat32")]
+    Fat32 {
+        start: u32,
+        geometry: fat32::Geometry,
+    },
+    #[cfg(feature = "exfat")]
+    ExFat {
+        start: u32,
+        geometry: exfat::Geometry,
+    },
+}
+
+async fn detect<D: BlockDevice>(device: &mut D) -> Result<Detected, Error<D::Error>> {
+    // One sector buffer serves the boot sector, the partition table and the backup boot sector in turn.
+    let mut sector = [0u8; BLOCK_SIZE];
+    device
+        .read_block(0, &mut sector)
+        .await
+        .map_err(Error::Device)?;
+
+    if is_exfat_boot(&sector) {
+        return detect_exfat(device, 0, &mut sector).await;
+    }
+    if is_fat32_boot(&sector) {
+        return detect_fat32(device, 0, &mut sector).await;
+    }
+    if is_fat_boot(&sector) {
+        return Err(Error::Unsupported);
+    }
+
+    let Some(start) = first_partition(&sector) else {
+        // No partition table: a superfloppy FAT32 volume whose boot sector is damaged.
+        return if read_backup_boot(device, 0, &mut sector).await {
+            detect_fat32(device, 0, &mut sector).await
+        } else {
+            Err(Error::NoPartition)
+        };
+    };
+    device
+        .read_block(start, &mut sector)
+        .await
+        .map_err(Error::Device)?;
+    if is_exfat_boot(&sector) {
+        return detect_exfat(device, start, &mut sector).await;
+    }
+    if is_fat32_boot(&sector) {
+        return detect_fat32(device, start, &mut sector).await;
+    }
+    if is_fat_boot(&sector) {
+        return Err(Error::Unsupported);
+    }
+    if read_backup_boot(device, start, &mut sector).await {
+        detect_fat32(device, start, &mut sector).await
+    } else {
+        Err(Error::BadBootSector)
+    }
+}
+
+/// Validates FAT32 from the boot sector in `boot`; if its geometry is damaged, the backup boot sector (sector 6 of the
+/// volume) gets a chance before the error is reported. `boot` is reused for the backup.
 #[cfg(feature = "fat32")]
-async fn mount_fat32<D: BlockDevice>(
-    mut device: D,
+async fn detect_fat32<D: BlockDevice>(
+    device: &mut D,
     start: u32,
-    boot: [u8; BLOCK_SIZE],
-) -> Result<Volume<D>, Error<D::Error>> {
+    boot: &mut [u8; BLOCK_SIZE],
+) -> Result<Detected, Error<D::Error>> {
     let blocks = device.num_blocks().await.map_err(Error::Device)?;
-    let error = match fat32::geometry(&boot, start, blocks) {
-        Ok(geometry) => return Ok(fat32_volume(device, start, geometry)),
+    let error = match fat32::geometry(boot, start, blocks) {
+        Ok(geometry) => return Ok(Detected::Fat32 { start, geometry }),
         Err(error) => error,
     };
-    if let Some(backup) = read_backup_boot(&mut device, start).await {
-        if let Ok(geometry) = fat32::geometry::<D::Error>(&backup, start, blocks) {
-            return Ok(fat32_volume(device, start, geometry));
+    if read_backup_boot(device, start, boot).await {
+        if let Ok(geometry) = fat32::geometry::<D::Error>(boot, start, blocks) {
+            return Ok(Detected::Fat32 { start, geometry });
         }
     }
     Err(error)
 }
 
 #[cfg(not(feature = "fat32"))]
-async fn mount_fat32<D: BlockDevice>(
-    _device: D,
+async fn detect_fat32<D: BlockDevice>(
+    _device: &mut D,
     _start: u32,
-    _boot: [u8; BLOCK_SIZE],
-) -> Result<Volume<D>, Error<D::Error>> {
+    _boot: &mut [u8; BLOCK_SIZE],
+) -> Result<Detected, Error<D::Error>> {
     Err(Error::FilesystemNotEnabled)
 }
 
-#[cfg(feature = "fat32")]
-fn fat32_volume<D: BlockDevice>(device: D, start: u32, geometry: fat32::Geometry) -> Volume<D> {
-    Volume {
-        inner: VolumeInner::Fat32(fat32::Volume::new(device, start, geometry)),
-        #[cfg(feature = "write")]
-        clock: default_clock,
-    }
-}
-
 #[cfg(feature = "exfat")]
-async fn mount_exfat<D: BlockDevice>(device: D, start: u32) -> Result<Volume<D>, Error<D::Error>> {
-    Ok(Volume {
-        inner: VolumeInner::ExFat(exfat::Volume::mount_at(device, start).await?),
-        #[cfg(feature = "write")]
-        clock: default_clock,
+async fn detect_exfat<D: BlockDevice>(
+    device: &mut D,
+    start: u32,
+    buffer: &mut [u8; BLOCK_SIZE],
+) -> Result<Detected, Error<D::Error>> {
+    Ok(Detected::ExFat {
+        start,
+        geometry: exfat::probe(device, start, buffer).await?,
     })
 }
 
 #[cfg(not(feature = "exfat"))]
-async fn mount_exfat<D: BlockDevice>(
-    _device: D,
+async fn detect_exfat<D: BlockDevice>(
+    _device: &mut D,
     _start: u32,
-) -> Result<Volume<D>, Error<D::Error>> {
+    _buffer: &mut [u8; BLOCK_SIZE],
+) -> Result<Detected, Error<D::Error>> {
     Err(Error::FilesystemNotEnabled)
 }
 
-async fn read_backup_boot<D: BlockDevice>(device: &mut D, start: u32) -> Option<[u8; BLOCK_SIZE]> {
-    let mut backup = [0u8; BLOCK_SIZE];
-    device
-        .read_block(start.checked_add(6)?, &mut backup)
-        .await
-        .ok()?;
-    is_fat32_boot(&backup).then_some(backup)
+/// Reads the backup boot sector (sector 6 of the volume) into `backup`; false when it cannot be read or is not a FAT32 boot
+/// sector. `backup` is only meaningful when this returns true.
+async fn read_backup_boot<D: BlockDevice>(
+    device: &mut D,
+    start: u32,
+    backup: &mut [u8; BLOCK_SIZE],
+) -> bool {
+    let Some(sector) = start.checked_add(6) else {
+        return false;
+    };
+    device.read_block(sector, backup).await.is_ok() && is_fat32_boot(backup)
 }
 
 fn is_exfat_boot(sector: &[u8; BLOCK_SIZE]) -> bool {
