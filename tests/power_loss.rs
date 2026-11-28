@@ -124,7 +124,9 @@ fn benign_with(line: &str, cross_link: bool) -> bool {
     }
     // An entry set that was being written across a sector boundary and is incomplete: no reader looks at it, a checker
     // offers to delete it. (A wrongly built set shows up in `os_write`, which allows none of this.)
-    if line.contains("unknown entry type") || line.contains("the checksum of a file is wrong") {
+    if line.contains("unknown entry type")
+        || (line.contains("the checksum") && line.contains("of a file is wrong"))
+    {
         return true;
     }
     // Long-name entries whose short entry was deleted.
