@@ -7,6 +7,8 @@ mod support;
 use core::future::Future;
 
 use sdmmc_async::testing::RamCard;
+#[cfg(feature = "write")]
+use sdmmc_async::BlockWrite;
 use sdmmc_async::{BlockDevice, File, Volume, BLOCK_SIZE};
 use support::{exfat_image, fat32_image, FileSpec};
 
@@ -25,6 +27,17 @@ impl BigDevice {
             card: RamCard::new(image),
             _padding: [0; BIG],
         }
+    }
+}
+
+#[cfg(feature = "write")]
+impl BlockWrite for BigDevice {
+    async fn write_block(
+        &mut self,
+        block: u32,
+        buffer: &[u8; BLOCK_SIZE],
+    ) -> Result<(), Self::Error> {
+        self.card.write_block(block, buffer).await
     }
 }
 
@@ -149,4 +162,37 @@ fn the_spi_card_futures_stay_small() {
     let read = size_of_future(&card.read_block(0, &mut block));
     eprintln!("read_block() is {read}");
     assert!(read <= 1024, "read_block() is {read} bytes");
+}
+
+/// The write operations borrow the volume like the read ones do, but build directory entries on the stack, so they are
+/// bigger. Capped here (measured on the host; the MCU numbers are in the README) so that they do not grow quietly.
+#[cfg(feature = "write")]
+#[test]
+fn the_write_operations_stay_within_their_budget() {
+    for (name, image) in [("fat32", fat32()), ("exfat", exfat_writable())] {
+        let mut volume = block_on(Volume::mount(BigDevice::new(image))).unwrap();
+        let mut file: File = block_on(volume.create_file("A.TXT")).unwrap();
+        let data = [0u8; 16];
+        // One at a time: each future borrows the volume.
+        macro_rules! measure {
+            ($operation:literal, $future:expr) => {
+                let size = size_of_future(&$future);
+                assert!(size <= 8192, "{name}: {} is {size} bytes", $operation);
+            };
+        }
+        measure!("write_file", volume.write_file(&mut file, &data));
+        measure!("flush_file", volume.flush_file(&mut file));
+        measure!("set_len", volume.set_len(&mut file, 0));
+        measure!("create_file", volume.create_file("B.TXT"));
+        measure!("create_dir", volume.create_dir("D"));
+        measure!("remove_file", volume.remove_file("A.TXT"));
+        measure!("remove_dir", volume.remove_dir("D"));
+        measure!("rename", volume.rename("A.TXT", "C.TXT"));
+        measure!("sync", volume.sync());
+    }
+}
+
+#[cfg(feature = "write")]
+fn exfat_writable() -> Vec<u8> {
+    support::exfat_image_writable(&[])
 }
