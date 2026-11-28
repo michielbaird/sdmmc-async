@@ -151,3 +151,32 @@ fn chip_select_stays_low_from_the_command_through_the_data_response() {
     assert_eq!(bench.assertions() - before, 2 + busy_polls);
     assert!(!bench.selected());
 }
+
+#[test]
+fn a_card_that_sends_no_data_response_times_out() {
+    let bench = bench(true);
+    let mut card = card(&bench);
+    bench.set_faults(SpiFaults {
+        write_no_response: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        block_on(card.write_block(10, &pattern(1))),
+        Err(SpiError::Timeout)
+    ));
+}
+
+#[test]
+fn a_write_command_refused_with_an_r1_error_is_reported_and_stores_nothing() {
+    let bench = bench(true);
+    let mut card = card(&bench);
+    bench.set_faults(SpiFaults {
+        write_command_r1: Some(0x40),
+        ..Default::default()
+    });
+    assert!(matches!(
+        block_on(card.write_block(10, &pattern(1))),
+        Err(SpiError::BadResponse(0x40))
+    ));
+    assert_eq!(bench.writes(), 0);
+}
