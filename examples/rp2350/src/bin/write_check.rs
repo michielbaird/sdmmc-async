@@ -1,6 +1,7 @@
 //! Checks block writes on a real card without losing data: writes a block back unchanged, then writes 64 test patterns to a
 //! block that looks unused (one repeated byte, found from the end of the card) and puts the original contents back.
-//! Wiring is as in `main.rs`. Run with `cargo run --release --bin write_check`.
+//! A cut in power during the pattern test can lose that one block's contents, so run it on a card you can afford to
+//! reformat, or where block-looking-unused really is unused. Wiring is as in `main.rs`. Run with `cargo run --release --bin write_check`.
 
 #![no_std]
 #![no_main]
@@ -51,6 +52,11 @@ async fn main(_spawner: Spawner) {
     info!("card: {} blocks", blocks);
 
     // 1. Write a block back unchanged: exercises CMD24 without changing anything on the card.
+    // Cards under 16 MiB do not have room for this test.
+    if blocks < 32_768 {
+        warn!("card too small for this test");
+        return;
+    }
     let block = 2048u32;
     let mut original = [0u8; BLOCK_SIZE];
     card.read_block(block, &mut original).await.unwrap();
@@ -67,7 +73,7 @@ async fn main(_spawner: Spawner) {
     // card; the original contents are put back afterwards.
     let mut saved = [0u8; BLOCK_SIZE];
     let mut last = 0;
-    for candidate in (blocks - 4096..blocks).rev() {
+    for candidate in (blocks.saturating_sub(4096)..blocks).rev() {
         card.read_block(candidate, &mut saved).await.unwrap();
         if saved.iter().all(|byte| *byte == saved[0]) {
             last = candidate;
