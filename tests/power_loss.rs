@@ -95,6 +95,25 @@ struct Case {
 /// What a checker says about a volume that lost power while being written, none of which is damage: it was marked in use,
 /// a cluster was allocated that no entry points to yet, the free-space counts are stale, one FAT copy lags the other.
 fn benign(line: &str) -> bool {
+    benign_with(line, false)
+}
+
+/// `cross_link` also allows what a checker says when two names share one chain: the state a rename that could not be done in
+/// one sector write passes through.
+fn benign_with(line: &str, cross_link: bool) -> bool {
+    if cross_link
+        && (line.contains("share clusters")
+            || line.contains("Truncating second")
+            || line.contains("Truncating file to 0")
+            || line.contains("cluster is already allocated for the other file")
+            || line.contains("truncated to 0 bytes")
+            || line.contains("cluster chain length is 0 bytes")
+            || line.contains("File size is")
+            || line.contains("(Maybe the start bit")
+            || line.contains("Not auto-correcting"))
+    {
+        return true;
+    }
     // A shortened file whose clusters were not freed yet: its size is already the new one, the chain is longer.
     if line.contains("cluster chain length is >") || line.contains("Truncating file to") {
         return true;
@@ -221,8 +240,9 @@ fn a_cut_in_power_anywhere_leaves_a_consistent_volume() {
     }
 }
 
-/// A rename writes the new entries before it removes the old ones: a cut can leave the file under both names, never under
-/// neither, and the data is intact whichever name it is opened by.
+/// A rename that fits in one sector write is atomic; the others write the new entries before removing the old, so a cut can
+/// leave the file under both names, never under neither. The data is intact whichever name it is opened by, and only the
+/// non-atomic renames may show a cross-link to the checker.
 #[test]
 fn a_cut_in_power_during_a_rename_never_loses_the_file() {
     let cases = cases();
@@ -245,22 +265,47 @@ fn a_cut_in_power_during_a_rename_never_loses_the_file() {
         block_on(volume.sync()).unwrap();
         let prepared = volume.into_device().into_image();
 
+        // (from, to, length, seed, atomic)
         let renames = [
             (
                 "a-rather-long-name-for-a-file.gcode",
                 "target/moved-somewhere-else.gcode",
                 20_000,
                 4,
+                false,
             ),
             (
                 "a-rather-long-name-for-a-file.gcode",
                 "renamed-in-place-with-a-long-name.gcode",
                 20_000,
                 4,
+                true,
             ),
-            ("short.txt", "other.txt", 900, 5),
+            (
+                "a-rather-long-name-for-a-file.gcode",
+                "A-rather-long-name-for-a-file.gcode",
+                20_000,
+                4,
+                true,
+            ),
+            (
+                "a-rather-long-name-for-a-file.gcode",
+                "a-rather-long-name-for-a-file.gcode",
+                20_000,
+                4,
+                true,
+            ),
+            ("short.txt", "SHORT.TXT", 900, 5, true),
+            ("short.txt", "other.txt", 900, 5, true),
+            (
+                "short.txt",
+                "a-name-that-needs-long-entries.txt",
+                900,
+                5,
+                false,
+            ),
         ];
-        for (from, to, length, seed) in renames {
+        for (from, to, length, seed, atomic) in renames {
             let mut volume = block_on(Volume::mount(RamCard::new(prepared.clone()))).unwrap();
             block_on(volume.rename(from, to)).unwrap();
             let total = volume.into_device().writes();
@@ -270,14 +315,23 @@ fn a_cut_in_power_during_a_rename_never_loses_the_file() {
                 let mut volume = block_on(Volume::mount(card)).unwrap();
                 let _ = block_on(volume.rename(from, to));
                 let image = volume.into_device().into_image();
-                let mut volume = block_on(Volume::mount(RamCard::new(image))).unwrap();
-                let found = get(&mut volume, from).or_else(|| get(&mut volume, to));
+                let mut mounted = block_on(Volume::mount(RamCard::new(image.clone()))).unwrap();
+                let found = get(&mut mounted, from).or_else(|| get(&mut mounted, to));
                 assert_eq!(
                     found,
                     Some(pattern(length, seed)),
                     "{}: {from} -> {to}: cut {cut} of {total}",
                     case.name
                 );
+                let path = dir.join("cut.img");
+                std::fs::write(&path, &image).unwrap();
+                let (_, output) = run(&case.fsck, &["-n", path.to_str().unwrap()]);
+                if let Some(line) = output.lines().find(|line| !benign_with(line, !atomic)) {
+                    panic!(
+                        "{}: {from} -> {to}: cut {cut} of {total}: {line}\n{output}",
+                        case.name
+                    );
+                }
             }
         }
     }

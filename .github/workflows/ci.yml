@@ -46,6 +46,7 @@ jobs:
       - run: cargo build --target thumbv7em-none-eabihf --no-default-features --features exfat
       - run: cargo build --target thumbv7em-none-eabihf --no-default-features
       - run: cargo build --target thumbv7em-none-eabihf --features write
+      - run: cargo build --target thumbv7em-none-eabihf --no-default-features --features write
 
   examples:
     runs-on: ubuntu-latest
@@ -71,12 +72,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.87
       - run: cargo build
-      - run: cargo build --features test-support
+      - run: cargo build --features write
+      - run: cargo build --features test-support,write
 
   docs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo doc --no-deps --features test-support
+      - run: cargo doc --no-deps --features test-support,write
       - run: cargo publish --dry-run

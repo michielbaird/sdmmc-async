@@ -216,23 +216,48 @@ fn filling_the_volume_reports_no_space_and_keeps_what_fit() {
     assert_eq!(read_all(&mut volume, &mut file).len(), written);
 }
 
+/// FAT entry 1 lives at byte 4 of the first FAT sector (sector 32 in the synthetic image); bit 27 set means "unmounted
+/// cleanly".
+fn clean_flag(image: &[u8]) -> bool {
+    let entry = u32::from_le_bytes(image[32 * 512 + 4..32 * 512 + 8].try_into().unwrap());
+    entry & 0x0800_0000 != 0
+}
+
 #[test]
-fn a_clean_volume_is_marked_dirty_while_writing_and_clean_after_sync() {
+fn a_clean_volume_is_marked_in_use_while_writing_and_clean_after_sync() {
+    let volume = base();
+    assert!(
+        clean_flag(volume.into_device().image()),
+        "the fixture starts clean"
+    );
     let mut volume = base();
     let mut file = open(&mut volume, "A.TXT");
     block_on(volume.write_file(&mut file, b"x")).unwrap();
-    let card = volume.into_device();
-    // FAT entry 1 lives at byte 4 of the first FAT sector (sector 32 in the synthetic image).
-    let image = card.image();
-    let entry = u32::from_le_bytes(image[32 * 512 + 4..32 * 512 + 8].try_into().unwrap());
-    assert_eq!(entry & 0x0800_0000, 0, "dirty while writing");
+    assert!(
+        !clean_flag(volume.into_device().image()),
+        "in use while writing"
+    );
 
-    let mut volume = mount(card.into_image());
+    let mut volume = base();
+    let mut file = open(&mut volume, "A.TXT");
+    block_on(volume.write_file(&mut file, b"x")).unwrap();
+    block_on(volume.flush_file(&mut file)).unwrap();
     block_on(volume.sync()).unwrap();
-    let image = volume.into_device().into_image();
+    assert!(clean_flag(volume.into_device().image()), "clean after sync");
+}
+
+#[test]
+fn a_volume_that_arrived_in_use_stays_so_after_sync() {
+    // A previous writer did not finish: only a checker should say the volume is fine.
+    let mut image = fat32_image(false, &[spec("A.TXT", "A       TXT", b"0123456789")]);
     let entry = u32::from_le_bytes(image[32 * 512 + 4..32 * 512 + 8].try_into().unwrap());
-    // Nothing was written in this mount, so sync leaves the flag as it found it (cleared by the earlier mount's write).
-    assert_eq!(entry & 0x0800_0000, 0);
+    image[32 * 512 + 4..32 * 512 + 8].copy_from_slice(&(entry & !0x0800_0000).to_le_bytes());
+    let mut volume = mount(image);
+    let mut file = open(&mut volume, "A.TXT");
+    block_on(volume.write_file(&mut file, b"z")).unwrap();
+    block_on(volume.flush_file(&mut file)).unwrap();
+    block_on(volume.sync()).unwrap();
+    assert!(!clean_flag(volume.into_device().image()));
 }
 
 #[test]

@@ -1,11 +1,11 @@
 //! Writing exFAT: the allocation bitmap, FAT chains, entry sets and file data.
 //!
-//! Writes go straight to the device, data first, then the allocation, then the directory entry set that makes the change
-//! visible. An entry set carries a checksum, so a set cut off half way is ignored by every reader rather than half
+//! Writes go straight to the device. A new cluster is taken in the bitmap (and the FAT) first, then the data goes into
+//! it, then the directory entry set that makes the change visible is written. An entry set carries a checksum, so a set cut off half way is ignored by every reader rather than half
 //! believed.
 
 use super::{Directory, Volume, ATTR_DIRECTORY, ENTRY_FILE, ENTRY_NAME, ENTRY_STREAM};
-use crate::name::{is_valid_name, MAX_NAME};
+use crate::name::{check_name, MAX_NAME};
 use crate::time::Timestamp;
 use crate::{BlockDevice, BlockWrite, Error, File, BLOCK_SIZE};
 
@@ -988,9 +988,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         now: Timestamp,
     ) -> Result<File, Error<D::Error>> {
         let (directory, name) = self.resolve_parent(path, None).await?;
-        if !is_valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         self.require_absent(&directory, name).await?;
         self.mark_dirty().await?;
         let loc = self
@@ -1024,9 +1022,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         now: Timestamp,
     ) -> Result<(), Error<D::Error>> {
         let (parent, name) = self.resolve_parent(path, None).await?;
-        if !is_valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         self.require_absent(&parent, name).await?;
         self.mark_dirty().await?;
         let cluster = self.allocate().await?;
@@ -1108,9 +1104,7 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         let old = entry.loc.exfat().ok_or(Error::InvalidOperation)?;
         let forbidden = entry.is_directory.then_some(entry.first_cluster);
         let (directory, name) = self.resolve_parent(to, forbidden).await?;
-        if !is_valid_name(name) {
-            return Err(Error::InvalidName);
-        }
+        check_name(name)?;
         match self.find_in(&directory, name).await {
             Ok(existing) => {
                 let same = existing.loc.exfat().is_some_and(|other| {
@@ -1151,9 +1145,19 @@ impl<D: BlockDevice + BlockWrite> Volume<D> {
         new[1][20..32].copy_from_slice(&set[1][20..32]);
         let checksum = set_checksum(&new[..new_count]);
         new[0][2..4].copy_from_slice(&checksum.to_le_bytes());
-        // A set in the same directory is placed before the old one goes, so a cut in power never leaves the file nameless.
-        self.place_set(&directory, &new[..new_count]).await?;
-        self.delete_set(&old).await?;
+        // Where it can, the new set goes over the old one in a single sector write. Otherwise it is placed first and the old
+        // one removed after: a cut in power then leaves the file under both names (which a checker calls two files sharing
+        // clusters and may truncate), never under neither.
+        let per_sector = BLOCK_SIZE as u32 / 32;
+        let in_place = old.dir_start == directory.start_cluster
+            && usize::from(old.count) == new_count
+            && old.pos.entry_in_sector + new_count as u32 <= per_sector;
+        if in_place {
+            self.write_run(old.cursor(), &new[..new_count]).await?;
+        } else {
+            self.place_set(&directory, &new[..new_count]).await?;
+            self.delete_set(&old).await?;
+        }
         Ok(())
     }
 }
