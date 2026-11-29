@@ -67,7 +67,7 @@ What to know before trusting it with data:
 
 ## Memory
 
-Everything here is `async`, so what an operation needs while it waits is part of its future, and a future lives wherever you await it (in Embassy, in the task's arena). Sizes measured on `thumbv6m-none-eabi`, release, rustc 1.100.0, `SpiSdCard` over an RP2040 `Spi` in an `ExclusiveDevice`, FAT32 and exFAT both built, with `RUSTC_BOOTSTRAP=1 cargo rustc --release -- -Zprint-type-sizes`:
+Everything here is `async`, so what an operation needs while it waits is part of its future, and a future lives wherever you await it (in Embassy, inside the task's own future). Sizes measured on `thumbv6m-none-eabi`, release, rustc 1.100.0, `SpiSdCard` over an RP2040 `Spi` in an `ExclusiveDevice`, FAT32 and exFAT both built, with `RUSTC_BOOTSTRAP=1 cargo rustc --release -- -Zprint-type-sizes`:
 
 | Future | Bytes |
 |---|---|
@@ -86,7 +86,9 @@ The card itself, `SpiSdCard`, is 2,588 bytes of which 2,571 are the scratch buff
 
 `mount` holds the card once, plus about 1 KB of work space (a mount used to be 15.5 KB because each layer held its own copy of the card). The tests in `tests/future_size.rs` fail if a future grows past those shapes.
 
-A mounted `Volume<SpiSdCard<..>>` is 3,136 bytes (the card, a 512-byte sector cache and the geometry; a little more with `write`). For Embassy, a task that holds a volume and awaits one operation at a time needs, in its arena, the volume, the largest future it awaits (`mount` at 3.7 KB, otherwise about 1.4 KB) and its own variables. Mounting in the same task that keeps the volume therefore needs roughly 3.1 KB + 3.7 KB before your own buffers: more than Embassy's default `task-arena-size`, which you raise with the `task-arena-size-*` feature of `embassy-executor`.
+A mounted `Volume<SpiSdCard<..>>` is 3,136 bytes (the card, a 512-byte sector cache and the geometry; a little more with `write`).
+
+For Embassy: a task's future holds whatever it keeps across an `.await`, so a task that holds a volume and awaits one operation at a time is about the volume, the largest future it awaits (`mount` at 3.7 KB, otherwise about 1.4 KB, more with `write`) and its own variables. With `embassy-executor` 0.8 and later each task's future is its own static, so that is what it adds to RAM and there is no arena to size. With 0.7 and earlier the tasks share an arena set by the `task-arena-size-*` features, which has to hold the sum of all the tasks' futures.
 
 ## Limits
 
