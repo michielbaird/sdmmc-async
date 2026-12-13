@@ -386,7 +386,7 @@ impl FakeCard {
     }
 }
 
-fn csd_v1(blocks: u32) -> [u8; 16] {
+pub(super) fn csd_v1(blocks: u32) -> [u8; 16] {
     let blocks = blocks.max(4);
     let c_size = (blocks / 4).saturating_sub(1);
     let mut csd = [0u8; 16];
@@ -398,7 +398,7 @@ fn csd_v1(blocks: u32) -> [u8; 16] {
     csd
 }
 
-fn csd_v2(blocks: u32) -> [u8; 16] {
+pub(super) fn csd_v2(blocks: u32) -> [u8; 16] {
     let c_size = (blocks / 1024).saturating_sub(1);
     let mut csd = [0u8; 16];
     csd[0] = 0x40;
