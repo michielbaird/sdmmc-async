@@ -7,6 +7,9 @@
 
 #[cfg(feature = "test-support")]
 extern crate std;
+// The test support is shared with this crate's own tests, which name the crate from outside.
+#[cfg(feature = "test-support")]
+extern crate self as sdmmc_async;
 
 mod block;
 mod error;

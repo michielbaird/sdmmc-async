@@ -1,5 +1,6 @@
 //! Test support for the crates that sit on this one: images of FAT32 and exFAT volumes with chosen files, and a card that
-//! serves one from memory. Needs `std`; behind the `test-support` feature.
+//! serves one from memory, and a simulated card in SD bus mode behind a host controller (`BusBench`), which follows the
+//! card's states and records the ways a driver breaks the protocol. Needs `std`; behind the `test-support` feature.
 
 use core::convert::Infallible;
 use std::vec::Vec;
@@ -9,7 +10,12 @@ use crate::{BlockDevice, BLOCK_SIZE};
 #[path = "../tests/support/images.rs"]
 mod images;
 
+#[allow(missing_docs, dead_code)]
+#[path = "../tests/support/sd_bus.rs"]
+mod sd_bus;
+
 pub use images::{exfat_image, exfat_image_writable, fat32_image, ExFileSpec, FileSpec};
+pub use sd_bus::{BusBench, BusFaults, SimHost};
 
 /// A card in memory: a volume image served block by block.
 pub struct RamCard {
