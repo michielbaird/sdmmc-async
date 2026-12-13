@@ -1,10 +1,10 @@
 [package]
 name = "sdmmc-async"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
-description = "An async, no_std, no-alloc SD card stack: an SPI-mode card driver and FAT32 and exFAT (read-only, or writable with the `write` feature), over embedded-hal-async."
+description = "An async, no_std, no-alloc SD card stack: SPI-mode and SD-bus-mode card drivers and FAT32 and exFAT (read-only, or writable with the `write` feature), over embedded-hal-async."
 readme = "README.md"
 exclude = ["examples", ".github"]
 repository = "https://github.com/michielbaird/sdmmc-async"
@@ -82,6 +82,10 @@ required-features = ["write", "test-support"]
 [[test]]
 name = "write_model"
 required-features = ["write", "test-support"]
+
+[[test]]
+name = "sd_bus"
+required-features = ["fat32"]
 
 [[test]]
 name = "spi"
