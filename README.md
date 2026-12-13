@@ -96,11 +96,12 @@ For Embassy: a task's future holds whatever it keeps across an `.await`, so a ta
 - No formatting; writing needs the `write` feature (see above).
 - exFAT: no TexFAT, ASCII-only case-insensitive name lookup (non-ASCII names open case-sensitively), 512-byte sectors.
 - SDXC cards work if formatted exFAT; SDHC cards work as FAT32 or exFAT. No FAT12 or FAT16.
-- SPI mode only, no SDIO.
+- SD bus mode (`SdBusCard`) is at the default speed only (no high-speed switch, no multi-block transfers), needs a host controller driver that implements `SdHost` (none is in this crate), and has not run on hardware. No SDIO function cards, no MMC.
 
 ## Tested
 
 - Host tests against a fake SPI card with injectable faults (a silent card, a bad CRC, corrupt data, card removal), synthetic images, and images written by tools that are not this crate: `mkfs.vfat` and `mtools` (`mcopy`, `mmd`) for FAT32, and `mkfs.exfat` (exfatprogs) and `ferrosys` (a filesystem-writing tool; optional) for exFAT. Those tests skip, with a message, for any tool that is not installed, so `cargo test` passes without them. They look on `PATH`; to use a tool tree elsewhere, set `SDMMC_FS_TOOLS` to a root with `sbin/mkfs.vfat`, `usr/bin/mcopy`, `usr/bin/mmd` and `usr/sbin/mkfs.exfat`, and `SDMMC_FERROSYS` to the `ferrosys` binary.
+- `SdBusCard`, on the host only: a simulated card in SD bus mode that follows the card's states and records protocol violations (a command too fast before the card has its address, mismatched data lines, a wrong reply type, byte addressing off a block): SDHC, SDSC and pre-version-2 cards, a slow power-up, an empty slot, a pulled card, CRC failures, and with `write` the busy wait and a card error.
 - On hardware, in throwaway bring-up images: an STM32F407 board and an RP2040 board, SDHC cards formatted FAT32 and exFAT, SPI modes 0 and 3, 1 to 16 MHz. Other cards, brands and hot removal have not been tried.
 - Writing, on the host: the same scenarios on both filesystems (overwrite, append across clusters, truncate and extend, a full volume, create, remove, rename and move, long and Unicode names, directories that grow, files that stop being contiguous), random sequences of operations compared with an in-memory model, `fsck.vfat` and `fsck.exfat` over volumes this crate wrote, and a power cut at every write of a sequence of operations and at every write of each kind of rename (`SDMMC_POWER_LOSS_STRIDE=1` checks every cut of the sequence; the default checks every fifth), with the checker run after each.
 - Writing, on hardware: an RP2350 board (Pico 2) with one SDHC card formatted exFAT, at 16 MHz: block writes, and `write_files`. Not tried: FAT32 on hardware, other cards, other boards, power cuts.
