@@ -1,12 +1,15 @@
 #![allow(dead_code)]
 
 mod images;
+mod sd_bus;
 mod spi;
 #[allow(dead_code)]
 pub mod tools;
 
 #[allow(unused_imports)]
 pub use images::{exfat_image, exfat_image_writable, fat32_image, ExFileSpec, FileSpec};
+#[allow(unused_imports)]
+pub use sd_bus::{BusBench, BusFaults, SimHost};
 #[allow(unused_imports)]
 pub use spi::{FakeCard, SimBus, SimDelay, SimSpi, SpiBench, SpiFaults};
 
