@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-13
+
+SD bus mode arrives: `SdBusCard`, for SDIO and SDMMC host controllers. Nothing that worked in 0.2.0 needs to change; the additions are new types only. A minor-version bump because of the size of the addition, as for 0.2.0.
 
 - New `SdBusCard`: an SD card in SD bus mode (the command line and one or four data lines of an SDIO or SDMMC host controller), as a `BlockDevice` and, with `write`, a `BlockWrite`. A host controller's driver implements the new `SdHost` trait (`command`, `read`, `write`, `set_clock`, `set_wide`), with `ReplyKind` and `HostFailure`; the card's errors are `SdBusError`. SDSC, SDHC and SDXC at the default speed (up to 25 MHz); no high-speed switch, no multi-block transfers, no card detect. Tested against a simulated card that follows the card's state machine and records protocol violations; on hardware, one run: a GD32F103's SDIO controller, one 8 GB SDHC card formatted FAT32, four lines at 12 MHz, mount, listings and the first block of two files.
 
