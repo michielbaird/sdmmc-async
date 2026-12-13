@@ -561,7 +561,7 @@ fn command_frame(index: u8, argument: u32) -> [u8; 6] {
     frame
 }
 
-fn blocks_from_csd(csd: &[u8; 16]) -> Option<u32> {
+pub(crate) fn blocks_from_csd(csd: &[u8; 16]) -> Option<u32> {
     let structure = csd[0] >> 6;
     let blocks = match structure {
         0 => {

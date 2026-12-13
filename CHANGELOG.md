@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New `SdBusCard`: an SD card in SD bus mode (the command line and one or four data lines of an SDIO or SDMMC host controller), as a `BlockDevice` and, with `write`, a `BlockWrite`. A host controller's driver implements the new `SdHost` trait (`command`, `read`, `write`, `set_clock`, `set_wide`), with `ReplyKind` and `HostFailure`; the card's errors are `SdBusError`. SDSC, SDHC and SDXC at the default speed (up to 25 MHz); no high-speed switch, no multi-block transfers, no card detect. Tested against a simulated card that follows the card's state machine and records protocol violations; **not yet run on hardware**.
+
 ## 0.2.0 - 2026-11-28
 
 Writing arrives, behind the `write` feature, and `Volume::mount()` gets four times smaller. Nothing that worked in 0.1.0 needs to change: the new `Error` and `SpiError` variants are covered by `#[non_exhaustive]`, and `mount` still `.await`s the same way. A minor-version bump because of the size of the addition, and because `mount` is now a plain function returning `impl Future` instead of an `async fn`.

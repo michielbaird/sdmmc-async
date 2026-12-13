@@ -8,6 +8,7 @@ It is not affiliated with the Embassy project. It works with Embassy's HALs beca
 
 - `BlockDevice`: an async trait over 512-byte blocks.
 - `SpiSdCard`: an SD card in SPI mode over any `embedded_hal_async::spi::SpiDevice` (CMD0, CMD8, ACMD41, CMD58, CMD16, CMD59, CMD9, CMD17; CRC7 on commands and CRC16 on data blocks). A read whose data token arrives late is repeated inside the driver.
+- `SdBusCard`: an SD card in SD bus mode, on a host controller's command line and one or four data lines (SDIO, SDMMC), over the `SdHost` trait a controller's driver implements: send a command, read a block, set the clock and the width (CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, CMD16, ACMD6, CMD17; default speed, up to 25 MHz). The controller checks the CRCs; a block that fails its CRC is read again. **It has run only against a simulated card, not on hardware.**
 - `Volume`: a mounted volume, FAT32 or exFAT detected from the boot sector, with one API for both: open the root or a path, list a directory, read a file, seek.
 - With the `write` feature: `BlockWrite` and card block writes (CMD24), and on `Volume` writing and appending to files, truncating, creating, removing and renaming files and directories (long names included), and `sync`.
 - With the `test-support` feature (needs `std`): a RAM card and FAT32 and exFAT image builders, for the tests of crates that use this one.
@@ -18,7 +19,7 @@ It is not affiliated with the Embassy project. It works with Embassy's HALs beca
 |---|---|---|
 | `fat32` | yes | the FAT32 reader |
 | `exfat` | yes | the exFAT reader |
-| `write` | no | writing: the `BlockWrite` trait, `SpiSdCard` writes (CMD24), and file and directory changes on FAT32 and exFAT |
+| `write` | no | writing: the `BlockWrite` trait, `SpiSdCard` and `SdBusCard` writes (CMD24), and file and directory changes on FAT32 and exFAT |
 | `test-support` | no | a RAM card and image builders (needs `std`) |
 
 Leave a filesystem out to save its code: `default-features = false, features = ["fat32"]`. With neither, `Volume`, `File`, `Directory`, `DirEntry` and `Name` are not built at all and only `BlockDevice` and `SpiSdCard` remain (a card as raw blocks). A card holding a filesystem that is not built in fails to mount with `Error::FilesystemNotEnabled`, so an embedder can tell it from a damaged card.
