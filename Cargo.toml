@@ -84,6 +84,10 @@ name = "write_model"
 required-features = ["write", "test-support"]
 
 [[test]]
+name = "sd_bus"
+required-features = ["fat32"]
+
+[[test]]
 name = "spi"
 required-features = ["fat32", "exfat"]
 
