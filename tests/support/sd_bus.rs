@@ -2,11 +2,35 @@
 //! the driver breaks the protocol, so a test can assert there were none.
 
 use std::cell::RefCell;
+use std::format;
 use std::rc::Rc;
+use std::string::String;
+use std::vec::Vec;
 
 use sdmmc_async::{HostFailure, ReplyKind, SdHost, BLOCK_SIZE};
 
-use super::spi::{csd_v1, csd_v2};
+/// The card-specific data of a standard-capacity card of `blocks` blocks (a multiple of four).
+fn csd_v1(blocks: u32) -> [u8; 16] {
+    let c_size = (blocks.max(4) / 4).saturating_sub(1);
+    let mut csd = [0u8; 16];
+    csd[5] = 9;
+    csd[6] = ((c_size >> 10) & 0x03) as u8;
+    csd[7] = (c_size >> 2) as u8;
+    csd[8] = ((c_size & 0x03) << 6) as u8;
+    csd
+}
+
+/// The card-specific data of a high-capacity card of `blocks` blocks (a multiple of 1024).
+fn csd_v2(blocks: u32) -> [u8; 16] {
+    let c_size = (blocks / 1024).saturating_sub(1);
+    let mut csd = [0u8; 16];
+    csd[0] = 0x40;
+    csd[5] = 9;
+    csd[7] = ((c_size >> 16) & 0x3f) as u8;
+    csd[8] = (c_size >> 8) as u8;
+    csd[9] = c_size as u8;
+    csd
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
