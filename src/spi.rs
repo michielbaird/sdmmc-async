@@ -511,8 +511,10 @@ where
         self.gaps.rotate_right(1);
         self.gaps[0] = gap;
         let longest = self.gaps.iter().copied().fold(0, usize::max);
-        // Every read clocks the whole window, so the margin over the longest gap is small: a quarter of it.
-        self.token_window = (longest + longest / 4 + MIN_TOKEN_WINDOW).min(MAX_TOKEN_WINDOW);
+        // Twice the longest, though every read clocks the whole window: with a quarter as margin, chip select rose inside
+        // the block in 3.5 % of reads at 8.6 MHz and 8 % at 26 MHz (hardware, 2026-12-26, a 128 GB card), and on a card
+        // that drops bytes there only the CRC stands between that and wrong data.
+        self.token_window = (longest * 2 + MIN_TOKEN_WINDOW).min(MAX_TOKEN_WINDOW);
     }
 
     fn check_data(&self, buffer: &[u8], received: u16) -> Result<(), SpiError<SPI::Error>> {

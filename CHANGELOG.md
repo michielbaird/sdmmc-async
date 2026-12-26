@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 - 2026-12-26
+
+A fix for SD cards in SPI mode that start a block late. No API changes.
 
 - `SpiSdCard`: a block that starts late no longer fails on a card that keeps sending it, less a byte or two, after chip select rises (#13). The wait for a late data token is now done in transactions several blocks long instead of one byte at a time, so the block usually arrives inside one chip-select assertion and costs no repeat. After a failed read the rest of the block is clocked out before the command is repeated, the token window follows the longest of the last four gaps instead of the last one, and a byte that is not a data token no longer changes it.
+- The cost: on the card measured (128 GB, on an STM32H723), a normal read takes about 0.1 ms longer than with 0.3.0 at every clock from 1 to 26 MHz (1.25 ms instead of 1.14 ms at 8.6 MHz), because the wider window is clocked on every read.
+- Tested on that card with 47,000 reads, part of them with chip select made to rise before or inside the block: none failed or returned wrong data. The card from the report has not been tried with this version.
 
 ## 0.3.0 - 2026-12-13
 
