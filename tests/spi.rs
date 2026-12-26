@@ -287,7 +287,12 @@ fn the_window_shrinks_again_when_the_card_gets_faster() {
         token_gap: 0,
         ..Default::default()
     });
-    read_one_block(&bench, &mut volume, &mut file);
+    // The window follows the longest of the last four gaps.
+    let mut fast_reads = 0;
+    while fast_reads < 4 {
+        let mut fast = block_on(volume.open_file("BIG.BIN")).unwrap();
+        fast_reads += read_one_block(&bench, &mut volume, &mut fast).1;
+    }
     bench.set_faults(SpiFaults {
         token_gap: 100,
         drop_response_on_cs_rise: true,
@@ -296,7 +301,7 @@ fn the_window_shrinks_again_when_the_card_gets_faster() {
     let (assertions, reads) = read_one_block(&bench, &mut volume, &mut again);
     assert!(
         assertions > reads,
-        "after a fast read the window is small again, so a gap of 100 on a strict card misses once and the read repeats"
+        "after fast reads the window is small again, so a gap of 100 on a strict card misses once and the read repeats"
     );
 }
 

@@ -7,7 +7,7 @@ It is not affiliated with the Embassy project. It works with Embassy's HALs beca
 ## What is in it
 
 - `BlockDevice`: an async trait over 512-byte blocks.
-- `SpiSdCard`: an SD card in SPI mode over any `embedded_hal_async::spi::SpiDevice` (CMD0, CMD8, ACMD41, CMD58, CMD16, CMD59, CMD9, CMD17; CRC7 on commands and CRC16 on data blocks). A read whose data token arrives late is repeated inside the driver.
+- `SpiSdCard`: an SD card in SPI mode over any `embedded_hal_async::spi::SpiDevice` (CMD0, CMD8, ACMD41, CMD58, CMD16, CMD59, CMD9, CMD17; CRC7 on commands and CRC16 on data blocks). A data token that arrives late is waited for, and a block that is damaged by chip select rising in the middle of it is read again inside the driver.
 - `SdBusCard`: an SD card in SD bus mode, on a host controller's command line and one or four data lines (SDIO, SDMMC), over the `SdHost` trait a controller's driver implements: send a command, read a block, set the clock and the width (CMD0, CMD8, ACMD41, CMD2, CMD3, CMD9, CMD7, CMD16, ACMD6, CMD17; default speed, up to 25 MHz). The controller checks the CRCs; a block that fails its CRC is read again. On hardware it has mounted and read one card on one controller (below).
 - `Volume`: a mounted volume, FAT32 or exFAT detected from the boot sector, with one API for both: open the root or a path, list a directory, read a file, seek.
 - With the `write` feature: `BlockWrite` and card block writes (CMD24), and on `Volume` writing and appending to files, truncating, creating, removing and renaming files and directories (long names included), and `sync`.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `SpiSdCard`: a block that starts late no longer fails on a card that keeps sending it, less a byte or two, after chip select rises (#13). The wait for a late data token is now done in transactions several blocks long instead of one byte at a time, so the block usually arrives inside one chip-select assertion and costs no repeat. After a failed read the rest of the block is clocked out before the command is repeated, the token window follows the longest of the last four gaps instead of the last one, and a byte that is not a data token no longer changes it.
+
 ## 0.3.0 - 2026-12-13
 
 SD bus mode arrives: `SdBusCard`, for SDIO and SDMMC host controllers. Nothing that worked in 0.2.0 needs to change; the additions are new types only. A minor-version bump because of the size of the addition, as for 0.2.0.

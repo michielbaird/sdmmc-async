@@ -26,9 +26,13 @@ pub enum SpiError<E> {
     WriteRejected(u8),
 }
 
-/// The SD spec allows a card 100 ms to start a read; the poll loop waits at least that long at any clock.
-const READ_TOKEN_POLLS: u32 = 2_000;
-const READ_TOKEN_POLL_US: u32 = 50;
+/// The SD spec allows a card 100 ms to start a read; the poll loop waits at least that long at any clock. The first poll
+/// follows the command at once, the others a delay.
+const READ_TOKEN_POLLS: u32 = 101;
+const READ_TOKEN_POLL_MS: u32 = 1;
+/// The length of one poll for a late data token, in blocks of the size being read (with token and CRC). The longer it is,
+/// the likelier that the token and the whole block land inside one chip-select assertion.
+const READ_TOKEN_POLL_BLOCKS: usize = 4;
 
 /// Repeats of a data read that failed (see `read_with_data`).
 const READ_RETRIES: usize = 2;
@@ -40,15 +44,19 @@ const WRITE_RETRIES: usize = 2;
 #[cfg(feature = "write")]
 const WRITE_FAST_POLLS: u32 = 64;
 #[cfg(feature = "write")]
+const WRITE_FAST_POLL_US: u32 = 50;
+#[cfg(feature = "write")]
 const WRITE_SLOW_POLLS: u32 = 500;
 
 /// A card answers a command within eight bytes.
 const R1_WINDOW: usize = 8;
 /// How many idle bytes the single-transaction read allows between the R1 and the data token. It starts
-/// at `START_TOKEN_WINDOW` and follows the gap the card actually shows, within these limits.
+/// at `START_TOKEN_WINDOW` and follows the longest of the last `GAPS` gaps the card showed, within these limits.
 const MIN_TOKEN_WINDOW: usize = 32;
 const START_TOKEN_WINDOW: usize = 256;
 const MAX_TOKEN_WINDOW: usize = 2_048;
+/// On some cards the gap depends on the sector and swings between reads, so one short gap does not shrink the window.
+const GAPS: usize = 4;
 const SCRATCH: usize = R1_WINDOW + MAX_TOKEN_WINDOW + 1 + BLOCK_SIZE + 2;
 
 /// The card must see at least 74 clock cycles with chip select high before its first command. A
@@ -65,11 +73,12 @@ pub async fn send_init_clocks<B: SpiBus<u8>>(bus: &mut B) -> Result<(), B::Error
 ///
 /// The SD spec wants chip select low from the command through the data block. A read is therefore
 /// one transaction: the command frame, a window for the R1 and the idle bytes before the data token,
-/// and the block with its CRC. The window follows the gap the card shows (it clocks the whole window
-/// every time, so it stays as small as the card allows). If the token has not arrived when the window
-/// ends, the read falls back to polling for it with chip select released between polls, which a card
-/// that aborts on chip select rising will fail; the window then grows, so a retry takes the single
-/// transaction path.
+/// and the block with its CRC. The window follows the gaps the card shows (it clocks the whole window
+/// every time, so it stays as small as the card allows). If the token has not arrived when that
+/// transaction ends, the read polls for it in transactions several blocks long, so chip select usually
+/// rises only while the card is still idle and the block then comes in one piece. A card that aborts
+/// when chip select rises, or drops bytes of a block that was under way, fails that attempt; the read
+/// then clocks out what is left of the block and repeats the command with a wider window.
 ///
 /// The `SpiDevice` must be at a clock of 400 kHz or less for `new`, and can be raised afterwards
 /// through `spi_mut`. A card's MISO driver can take a clock edge to let go of the line after chip
@@ -82,6 +91,8 @@ pub struct SpiSdCard<SPI, D> {
     blocks: u32,
     check_crc: bool,
     token_window: usize,
+    /// The gaps before the last data tokens, newest first.
+    gaps: [usize; GAPS],
     scratch: [u8; SCRATCH],
 }
 
@@ -119,6 +130,7 @@ where
             blocks: 0,
             check_crc: false,
             token_window: START_TOKEN_WINDOW,
+            gaps: [0; GAPS],
             scratch: [0xff; SCRATCH],
         };
         match card.initialise().await {
@@ -334,7 +346,7 @@ where
                 return Ok(());
             }
             if poll < WRITE_FAST_POLLS {
-                self.delay.delay_us(READ_TOKEN_POLL_US).await;
+                self.delay.delay_us(WRITE_FAST_POLL_US).await;
             } else {
                 self.delay.delay_ms(1).await;
             }
@@ -350,28 +362,45 @@ where
 
     /// A command that answers with a data block. A read whose token came later than the window allowed can fail on a
     /// card that cannot resume a block after chip select rises (hardware, 2026-11-25: about 1 % of scattered reads on
-    /// an SDHC card, the same blocks at every clock). That failure widened the window, so the repeat is one
+    /// an SDHC card, the same blocks at every clock). That failure widened the window, so the repeat is usually one
     /// transaction; the caller never sees the first failure.
+    ///
+    /// Other cards go on sending the block, less a byte or two, when they are selected again (issue #13), and would
+    /// answer the next command in the middle of it. So the rest is clocked out after every failure, the last included.
     async fn read_with_data(
         &mut self,
         index: u8,
         argument: u32,
         buffer: &mut [u8],
     ) -> Result<(), SpiError<SPI::Error>> {
-        let mut result = self.read_with_data_once(index, argument, buffer).await;
-        for _ in 0..READ_RETRIES {
+        let mut attempt = 0;
+        loop {
+            let result = self.read_with_data_once(index, argument, buffer).await;
             if !matches!(
                 result,
                 Err(SpiError::BadResponse(_) | SpiError::Timeout | SpiError::BadCrc)
             ) {
-                break;
+                return result;
             }
-            result = self.read_with_data_once(index, argument, buffer).await;
+            self.drain_block(buffer.len()).await?;
+            if attempt == READ_RETRIES {
+                return result;
+            }
+            attempt += 1;
         }
-        result
     }
 
-    /// One attempt: one chip-select assertion when the token arrives inside the window and polling otherwise.
+    /// Clocks out what the card may still be sending of a block of `length` bytes: token, data and CRC.
+    async fn drain_block(&mut self, length: usize) -> Result<(), SpiError<SPI::Error>> {
+        let scratch = &mut self.scratch[..1 + length + 2];
+        scratch.fill(0xff);
+        self.spi
+            .transaction(&mut [Operation::TransferInPlace(scratch)])
+            .await
+            .map_err(SpiError::Spi)
+    }
+
+    /// One attempt: one chip-select assertion when the token arrives inside the window, and polling otherwise.
     async fn read_with_data_once(
         &mut self,
         index: u8,
@@ -403,51 +432,60 @@ where
         // The token can be anywhere after the R1, including past the window: the transaction clocks
         // idle bytes through the block's own part of the buffer too, so search all of it.
         let first_idle = r1_at + 1;
-        let wanted = buffer.len() + 2;
-        let mut crc = [0xffu8; 2];
         if let Some(gap) = scratch[first_idle..].iter().position(|byte| *byte != 0xff) {
-            let token_at = first_idle + gap;
-            let token = scratch[token_at];
-            let after = &scratch[token_at + 1..];
-            let have = after.len().min(wanted);
-            let data_have = have.min(buffer.len());
-            if token == 0xfe {
-                buffer[..data_have].copy_from_slice(&after[..data_have]);
-                crc[..have - data_have].copy_from_slice(&after[data_have..have]);
-            }
-            self.learn_gap(gap);
-            if token != 0xfe {
-                return Err(SpiError::BadResponse(token));
-            }
-            return if have == wanted {
-                self.check_data(buffer, u16::from_be_bytes(crc))
-            } else {
-                self.finish_block(buffer, data_have, crc, have - data_have)
-                    .await
-            };
+            return self.take_block(first_idle + gap, length, gap, buffer).await;
         }
 
         let mut waited = length - first_idle;
         self.token_window = MAX_TOKEN_WINDOW;
-        let mut token = 0xff;
-        for _ in 0..READ_TOKEN_POLLS {
-            let mut byte = [0xff];
+        let length = READ_TOKEN_POLL_BLOCKS * (1 + buffer.len() + 2);
+        for poll in 0..READ_TOKEN_POLLS {
+            if poll > 0 {
+                self.delay.delay_ms(READ_TOKEN_POLL_MS).await;
+            }
+            let scratch = &mut self.scratch[..length];
+            scratch.fill(0xff);
             self.spi
-                .transaction(&mut [Operation::TransferInPlace(&mut byte)])
+                .transaction(&mut [Operation::TransferInPlace(scratch)])
                 .await
                 .map_err(SpiError::Spi)?;
-            token = byte[0];
-            if token != 0xff {
-                break;
+            if let Some(token_at) = scratch.iter().position(|byte| *byte != 0xff) {
+                return self
+                    .take_block(token_at, length, waited + token_at, buffer)
+                    .await;
             }
-            waited += 1;
-            self.delay.delay_us(READ_TOKEN_POLL_US).await;
+            waited += length;
         }
+        Err(SpiError::BadResponse(0xff))
+    }
+
+    /// Takes the block whose token is at `token_at` in the first `length` bytes of the scratch buffer, reading what is
+    /// missing of it. `gap` is the number of idle bytes the card sent before the token.
+    async fn take_block(
+        &mut self,
+        token_at: usize,
+        length: usize,
+        gap: usize,
+        buffer: &mut [u8],
+    ) -> Result<(), SpiError<SPI::Error>> {
+        let token = self.scratch[token_at];
         if token != 0xfe {
             return Err(SpiError::BadResponse(token));
         }
-        self.learn_gap(waited);
-        self.finish_block(buffer, 0, crc, 0).await
+        self.learn_gap(gap);
+        let after = &self.scratch[token_at + 1..length];
+        let wanted = buffer.len() + 2;
+        let have = after.len().min(wanted);
+        let data_have = have.min(buffer.len());
+        let mut crc = [0xffu8; 2];
+        buffer[..data_have].copy_from_slice(&after[..data_have]);
+        crc[..have - data_have].copy_from_slice(&after[data_have..have]);
+        if have == wanted {
+            self.check_data(buffer, u16::from_be_bytes(crc))
+        } else {
+            self.finish_block(buffer, data_have, crc, have - data_have)
+                .await
+        }
     }
 
     /// Reads the rest of a block whose first `data_have` data bytes and `crc_have` CRC bytes are in hand.
@@ -470,7 +508,10 @@ where
     }
 
     fn learn_gap(&mut self, gap: usize) {
-        self.token_window = (gap * 2 + MIN_TOKEN_WINDOW).clamp(MIN_TOKEN_WINDOW, MAX_TOKEN_WINDOW);
+        self.gaps.rotate_right(1);
+        self.gaps[0] = gap;
+        let longest = self.gaps.iter().copied().fold(0, usize::max);
+        self.token_window = (longest * 2 + MIN_TOKEN_WINDOW).min(MAX_TOKEN_WINDOW);
     }
 
     fn check_data(&self, buffer: &[u8], received: u16) -> Result<(), SpiError<SPI::Error>> {
