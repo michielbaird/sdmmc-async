@@ -511,7 +511,8 @@ where
         self.gaps.rotate_right(1);
         self.gaps[0] = gap;
         let longest = self.gaps.iter().copied().fold(0, usize::max);
-        self.token_window = (longest * 2 + MIN_TOKEN_WINDOW).min(MAX_TOKEN_WINDOW);
+        // Every read clocks the whole window, so the margin over the longest gap is small: a quarter of it.
+        self.token_window = (longest + longest / 4 + MIN_TOKEN_WINDOW).min(MAX_TOKEN_WINDOW);
     }
 
     fn check_data(&self, buffer: &[u8], received: u16) -> Result<(), SpiError<SPI::Error>> {
