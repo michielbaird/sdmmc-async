@@ -365,7 +365,7 @@ where
     /// an SDHC card, the same blocks at every clock). That failure widened the window, so the repeat is usually one
     /// transaction; the caller never sees the first failure.
     ///
-    /// Other cards go on sending the block, less a byte or two, when they are selected again (issue #13), and would
+    /// Other cards go on sending the block, less a byte or two, when they are selected again (reported against 0.3.0), and would
     /// answer the next command in the middle of it. So the rest is clocked out after every failure, the last included.
     async fn read_with_data(
         &mut self,
@@ -456,7 +456,7 @@ where
             }
             waited += length;
         }
-        Err(SpiError::BadResponse(0xff))
+        Err(SpiError::Timeout)
     }
 
     /// Takes the block whose token is at `token_at` in the first `length` bytes of the scratch buffer, reading what is

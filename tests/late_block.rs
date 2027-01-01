@@ -1,4 +1,4 @@
-//! A card that keeps sending its block after chip select rises, less a few bytes (from the report in issue #13).
+//! A card that keeps sending its block after chip select rises, less a few bytes (from a report against 0.3.0).
 use core::{
     cell::RefCell,
     convert::Infallible,
@@ -141,6 +141,16 @@ fn read(gaps: &[usize], lost: usize) -> (u32, Result<bool, sdmmc_async::SpiError
     let result = block_on(card.read_block(2, &mut data)).map(|()| data == sector(2));
     let used = bus.0.borrow().reads - before;
     (used, result)
+}
+
+#[test]
+fn a_block_that_never_comes_times_out() {
+    // Longer than the poll budget (101 polls of four blocks) of all three attempts together, so no block arrives.
+    let never = 1_000_000;
+    assert_eq!(
+        read(&[never, never, never], 0),
+        (3, Err(sdmmc_async::SpiError::Timeout))
+    );
 }
 
 #[test]
