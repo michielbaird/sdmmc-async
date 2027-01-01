@@ -1,10 +1,17 @@
 # Changelog
 
+## 0.3.2 - 2027-01-01
+
+A small fix for SD cards in SPI mode. No API changes.
+
+- `SpiSdCard`: a read whose data block never starts (the card accepted the command, then sent nothing for the whole wait) now fails with `SpiError::Timeout`, as its documentation says, instead of `SpiError::BadResponse(0xff)`. 0xff is the idle byte, not a response. 0.3.0 and 0.3.1 did the same.
+- The repository was moved: its history was rewritten (commit author addresses only; no file changed) and it was created again at the same address. Issue and pull request numbers before this release refer to the old repository, so the report behind 0.3.1 is now described rather than linked. The crates.io packages for 0.1.0 to 0.3.1 record commit IDs from the old history; tags `v0.1.0` to `v0.3.1` mark the matching commits in the new one.
+
 ## 0.3.1 - 2026-12-26
 
 A fix for SD cards in SPI mode that start a block late. No API changes.
 
-- `SpiSdCard`: a block that starts late no longer fails on a card that keeps sending it, less a byte or two, after chip select rises (#13). The wait for a late data token is now done in transactions several blocks long instead of one byte at a time, so the block usually arrives inside one chip-select assertion and costs no repeat. After a failed read the rest of the block is clocked out before the command is repeated, the token window follows the longest of the last four gaps instead of the last one, and a byte that is not a data token no longer changes it.
+- `SpiSdCard`: a block that starts late no longer fails on a card that keeps sending it, less a byte or two, after chip select rises (reported against 0.3.0). The wait for a late data token is now done in transactions several blocks long instead of one byte at a time, so the block usually arrives inside one chip-select assertion and costs no repeat. After a failed read the rest of the block is clocked out before the command is repeated, the token window follows the longest of the last four gaps instead of the last one, and a byte that is not a data token no longer changes it.
 - The cost: on the card measured (128 GB, on an STM32H723), a normal read takes about 0.1 ms longer than with 0.3.0 at every clock from 1 to 26 MHz (1.25 ms instead of 1.14 ms at 8.6 MHz), because the wider window is clocked on every read.
 - Tested on that card with 47,000 reads, part of them with chip select made to rise before or inside the block: none failed or returned wrong data. The card from the report has not been tried with this version.
 
